@@ -133,7 +133,10 @@
     // v4.0：流式直写硬盘
     writer: null,       // WritableFileStream（video.flv）
     directOk: false,    // 当前是否已打开 FSA 直写
-    segDirName: ''      // 当前段目录名（时间戳_房间号）
+    segDirName: '',     // 当前段目录名（时间戳_房间号）
+    // v4.0.1：downloads 兜底通道管理
+    downloadIds: [],    // 浏览器下载项 id（停止/切段时强制取消）
+    dlActive: false     // 兜底下载进行中（防并发）
   };
 
   function setSessionFromUrl(url) {
@@ -272,11 +275,32 @@
         url,
         filename,
         conflictAction: 'uniquify'
+      }, (id) => {
+        if (chrome.runtime.lastError) {
+          console.log('[xhs-rec] downloads 启动失败：', chrome.runtime.lastError.message);
+          return;
+        }
+        // v4.0.1：记录下载项 id（停止/切段时可强制取消）
+        if (id != null && flvStream.downloadIds.indexOf(id) < 0) {
+          flvStream.downloadIds.push(id);
+        }
       });
       return true;
     } catch (e) {
       console.log('[xhs-rec] downloads 兜底失败：', (e && e.message) || e);
       return false;
+    }
+  }
+
+  // v4.0.1：强制取消所有进行中的浏览器下载（停止录制/切换时调用，避免下载"停不下来"）
+  function cancelBrowserDownloads() {
+    const ids = flvStream.downloadIds.slice();
+    flvStream.downloadIds = [];
+    flvStream.dlActive = false;
+    for (const id of ids) {
+      try {
+        chrome.downloads.cancel(id, () => {});
+      } catch (e) { /* ignore */ }
     }
   }
 
@@ -370,9 +394,16 @@
     }
     if (state.channel === 'download') {
       // 兜底通道：浏览器自行下载（不建立本地流，避免双重拉流；监测交给 downloads.onChanged）
+      // v4.0.1：防并发——进行中同 URL 不重复触发；新 URL 先取消旧的
+      if (flvStream.dlActive) {
+        if (flvStream.activeUrl === url) return;
+        cancelBrowserDownloads();
+      }
+      flvStream.activeUrl = url;
+      flvStream.dlActive = true;
+      flvStream.downloading = false;
       console.log('[xhs-rec] 使用浏览器下载通道：' + subName + '/video.flv');
       downloadViaBrowser(subName + '/video.flv', url);
-      flvStream.downloading = false;
       return;
     }
 
@@ -505,6 +536,7 @@
     clearFlvRetry();
     stopStallCheck();
     flvStream.lastUrlChange = Date.now();
+    cancelBrowserDownloads(); // v4.0.1：停止/切换时取消进行中的浏览器下载
     if (flvStream.controller) {
       try { flvStream.controller.abort(); } catch (e) { /* ignore */ }
       flvStream.controller = null;
@@ -515,12 +547,22 @@
     await closeVideoWriter();
   }
 
-  // v4.0：浏览器下载兜底通道监测（中断 → 自动重试）
+  // v4.0：浏览器下载兜底通道监测（中断 → 自动重试；完成 → 清状态）
   chrome.downloads.onChanged.addListener((delta) => {
-    if (!state.recording || state.channel !== 'download') return;
     if (delta.state && delta.state.current === 'interrupted') {
-      console.log('[xhs-rec] 浏览器下载中断，自动重试...');
-      scheduleFlvRetry();
+      const id = delta.id;
+      flvStream.downloadIds = flvStream.downloadIds.filter((x) => x !== id);
+      if (state.recording && state.channel === 'download' && flvStream.dlActive) {
+        console.log('[xhs-rec] 浏览器下载中断，自动重试...');
+        flvStream.dlActive = false;
+        scheduleFlvRetry();
+      }
+    } else if (delta.state && delta.state.current === 'complete') {
+      const id = delta.id;
+      flvStream.downloadIds = flvStream.downloadIds.filter((x) => x !== id);
+      if (state.recording && state.channel === 'download') {
+        // 完成（浏览器对长连接流通常不断）——正常段结束，无动作
+      }
     }
   });
 
@@ -574,6 +616,13 @@
   }
 
   // ---------- 消息处理 ----------
+  // v4.0.1：只接受「录制中的标签页」上报的数据，防止其他直播间标签页/iframe 串扰触发并发下载
+  function fromRecordingTab(sender) {
+    if (!state.tabId) return true;
+    if (!sender || !sender.tab) return true;
+    return sender.tab.id === state.tabId;
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (!message || message.target !== BG) return;
 
@@ -584,11 +633,13 @@
         break;
 
       case 'comments':
+        if (!fromRecordingTab(sender)) { sendResponse({ ok: true }); break; }
         handleComments(message.comments || []);
         sendResponse({ ok: true });
         break;
 
       case 'flv-url':
+        if (!fromRecordingTab(sender)) { sendResponse({ ok: true }); break; }
         if (message.url) {
           state.flvUrl = message.url;
           // 录制中收到新 FLV URL → 立即（重新）拉流，满足"每次点击重新触发 + 切清晰度 + 断流后新 URL 恢复"
@@ -614,6 +665,11 @@
       case 'record-started':
         // v3.8：区分「新会话」与「页面刷新/SW 恢复」——恢复时绝不能清库/重置分段（否则已录数据丢失）
         if (state.recording) {
+          // v4.0.1：恢复只认「原录制标签页」——其他直播间标签页加载时也会发 record-started，必须忽略
+          if (sender && sender.tab && state.tabId && sender.tab.id !== state.tabId) {
+            sendResponse({ ok: true, ignored: true });
+            break;
+          }
           // 恢复场景：保留数据与分段，仅更新 tab/URL，重新请求流
           if (sender && sender.tab) {
             state.tabId = sender.tab.id;

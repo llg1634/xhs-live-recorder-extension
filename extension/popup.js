@@ -538,6 +538,26 @@ if (exportDataBtn) {
   });
 }
 
+// v4.0.1：打开保存文件夹按钮（通过浏览器下载记录定位；FSA 直写不暴露系统路径，提示目录名）
+const openDirBtn = $('openDirBtn');
+if (openDirBtn) {
+  openDirBtn.addEventListener('click', async () => {
+    const status = $('status');
+    try {
+      const items = await chrome.downloads.search({ limit: 20, orderBy: ['-startTime'] });
+      const hit = (items || []).find((it) => /(video\.flv|comments\.(ass|srt|jsonl))$/.test(it.filename || ''));
+      if (hit) {
+        chrome.downloads.show(hit.id); // 系统文件管理器打开所在文件夹
+        status.textContent = '已打开保存文件夹（浏览器下载定位）';
+        status.className = 'status rec';
+        return;
+      }
+    } catch (e) { /* ignore */ }
+    status.textContent = '暂无浏览器下载记录。直写目录的文件在你点「选择」时选中的文件夹里（子文件夹：时间戳_房间号）';
+    status.className = 'status';
+  });
+}
+
 // v4.0：清理历史缓存（IndexedDB 中的旧版 FLV chunks/评论残留；二次确认）
 const clearCacheBtn = $('clearCacheBtn');
 if (clearCacheBtn) {
