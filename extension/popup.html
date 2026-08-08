@@ -160,8 +160,10 @@
       <div class="row"><span class="k">直播间</span><span class="v" id="room">-</span></div>
       <div class="row"><span class="k">时长</span><span class="v" id="duration">00:00</span></div>
       <div class="row"><span class="k">数据量</span><span class="v" id="bytes">0 B</span></div>
+      <div class="row"><span class="k">已写盘</span><span class="v" id="written">0 B</span></div>
       <div class="row"><span class="k">评论数</span><span class="v strong" id="count">0</span></div>
       <div class="row"><span class="k">分段</span><span class="v" id="segCount">-</span></div>
+      <div class="row"><span class="k">保存方式</span><span class="v" id="channel">-</span></div>
       <div class="row"><span class="k">视频流</span><span class="v" id="flv">等待捕获...</span></div>
       <div class="status" id="status">就绪</div>
       <div class="status" id="exportStatus" style="display:none; color:#e02a3f; font-weight:700;"></div>
@@ -170,7 +172,7 @@
     <div class="card">
       <div class="row"><span class="k">输出目录</span></div>
       <div class="dirrow">
-        <span class="dirname" id="outdir">未选择（导出为浏览器下载）</span>
+        <span class="dirname" id="outdir">未选择（保存到浏览器下载）</span>
         <button id="pickDirBtn" class="secondary">选择</button>
       </div>
     </div>
@@ -188,11 +190,16 @@
       <button id="exportDataBtn" class="secondary" style="display:none;">导出数据</button>
     </div>
 
+    <div class="actions">
+      <button id="clearCacheBtn" class="secondary" style="min-height:30px; font-size:11.5px;">清理历史缓存</button>
+    </div>
+
     <div class="hint">
-      开始后插件自动捕获当前直播间 FLV 流与真实评论；点「停止并导出」后写入所选目录下的
-      <code>时间戳_房间号/</code> 文件夹（<code>video.flv</code>、<code>comments.ass</code>、<code>comments.srt</code>、<code>comments.jsonl</code>）。
+      开始录制后，插件把 FLV 流实时写入所选输出目录下的 <code>时间戳_房间号/</code>
+      （<code>video.flv</code> 边下边写，停止时自动补 <code>comments.ass</code>、<code>comments.srt</code>、<code>comments.jsonl</code>）。
+      未选择/未授权目录时自动保存到浏览器下载目录。
       断流超过 10 秒会自动重试，每次重连成功生成新的时间段文件夹（不拼接）。
-      首次导出若弹出"访问文件夹"授权请允许；写入期间请保持弹窗打开。
+      「清理历史缓存」仅清除旧版本存留在 IndexedDB 的数据（v4 后视频直接写盘，不再使用缓存）。
     </div>
 
     <script src="popup.js"></script>

@@ -79,10 +79,19 @@ function renderState(state) {
   $('count').textContent = String((state && state.commentCount) || 0);
   $('flv').textContent = (state && state.flvUrl) || (recording ? '等待捕获...' : '未开始');
   $('segCount').textContent = (state && state.segmentCount) ? String(state.segmentCount) + ' 段' : '-';
+  // v4.0：通道与写盘字节
+  const chEl = $('channel');
+  if (chEl) {
+    chEl.textContent = !state ? '-' : (state.channel === 'download' ? '浏览器下载' : '直写输出目录');
+  }
+  const wbEl = $('written');
+  if (wbEl) {
+    wbEl.textContent = fmtBytes((state && state.writtenBytes) || 0) + (recording ? '' : '');
+  }
 
   const btn = $('toggleBtn');
   if (recording) {
-    btn.textContent = '停止并导出';
+    btn.textContent = '停止录制';
     btn.classList.remove('primary');
     btn.classList.add('secondary');
   } else {
@@ -484,15 +493,29 @@ $('toggleBtn').addEventListener('click', async () => {
   const state = await sendBg({ type: 'get-state' });
   const recording = !!(state && state.recording);
   if (recording) {
-    // 停止并导出（全部在 popup 上下文）
+    // v4.0：停止录制——FLV 已实时直写硬盘，background 停流 + 补写评论文件
     stat = state;
     currentUrl = (state && state.url) || '';
     const stopResp = await sendBg({ type: 'stop-export', tabId: currentTabId });
     if (stopResp && stopResp.ok) {
       stat = { ...stat, ...stopResp };
+      const status = $('status');
+      const where = stopResp.channel === 'download' ? '浏览器下载目录' : '输出目录';
+      status.textContent = `已停止：视频已保存到${where}（${stopResp.segments ? stopResp.segments.length : 1} 段，评论文件 ${stopResp.commentFiles || 0} 个）`;
+      status.className = 'status rec';
+      const exportEl = $('exportStatus');
+      if (exportEl) {
+        exportEl.style.display = 'block';
+        exportEl.textContent = stopResp.channel === 'download'
+          ? '提示：当前未授权输出目录，文件保存在浏览器下载目录（可在扩展里重新「选择」输出目录授权）'
+          : `完成：${fmtBytes(stopResp.writtenBytes || 0)} 已写入 ${stopResp.segments ? stopResp.segments.length : 1} 个时间段文件夹`;
+        exportEl.style.color = '#e02a3f';
+      }
+    } else {
+      const status = $('status');
+      status.textContent = '停止失败，请重试';
+      status.className = 'status err';
     }
-    const ok = await doExportFromPopup(stat);
-    if (!ok) refreshExportBtn(); // 导出失败/无数据 → 仍有数据则保留按钮
   } else {
     // 开始录制：清空导出状态显示
     const exportEl = $('exportStatus');
@@ -512,6 +535,35 @@ if (exportDataBtn) {
     exportDataBtn.disabled = true;
     await doExportFromPopup(null);
     exportDataBtn.disabled = false;
+  });
+}
+
+// v4.0：清理历史缓存（IndexedDB 中的旧版 FLV chunks/评论残留；二次确认）
+const clearCacheBtn = $('clearCacheBtn');
+if (clearCacheBtn) {
+  clearCacheBtn.addEventListener('click', async () => {
+    const ok = window.confirm('确定清理历史缓存？\n\n将删除扩展 IndexedDB 中所有未导出的旧录制数据（v4 之后视频直接写盘，不再占用缓存）。\n如需保留，请先点「导出数据」导出后再清理。');
+    if (!ok) return;
+    clearCacheBtn.disabled = true;
+    try {
+      const d = await openDirDb();
+      await new Promise((resolve, reject) => {
+        const tx = d.transaction([DIR_CHUNKS, DIR_COMMENTS], 'readwrite');
+        tx.objectStore(DIR_CHUNKS).clear();
+        tx.objectStore(DIR_COMMENTS).clear();
+        tx.oncomplete = resolve;
+        tx.onerror = () => reject(tx.error);
+      });
+      const status = $('status');
+      status.textContent = '历史缓存已清理';
+      status.className = 'status rec';
+    } catch (e) {
+      const status = $('status');
+      status.textContent = '清理失败：' + (e && e.message ? e.message : e);
+      status.className = 'status err';
+    }
+    clearCacheBtn.disabled = false;
+    refreshExportBtn();
   });
 }
 

@@ -104,7 +104,9 @@
     currentSegId: '',           // v3.7：当前分段
     tabId: null,                // v3.8：录制标签页（刷新用）
     lastReloadAt: 0,            // v3.8：上次强制刷新时间（30s 限频）
-    lastDataMs: 0               // v3.8：最后读到 FLV 数据的时间（看门狗用）
+    lastDataMs: 0,              // v3.8：最后读到 FLV 数据的时间（看门狗用）
+    channel: 'direct',          // v4.0：下载通道 'direct'(FSA 直写输出目录) | 'download'(浏览器下载)
+    writtenBytes: 0             // v4.0：本次录制实际写盘字节（FSA 通道实时累计）
   };
 
   // 断流判定阈值：10 秒无新数据视为断流（网络抖动 2~3 秒不误判）
@@ -127,7 +129,11 @@
     lastUrlChange: 0,
     lastDataAt: 0,      // v3.7：最后读到数据的时间（断流判定）
     gotData: false,     // v3.7：当前段是否读到过数据（无数据的重试不产生新段）
-    stallTimer: null    // v3.7：无数据心跳检测
+    stallTimer: null,   // v3.7：无数据心跳检测
+    // v4.0：流式直写硬盘
+    writer: null,       // WritableFileStream（video.flv）
+    directOk: false,    // 当前是否已打开 FSA 直写
+    segDirName: ''      // 当前段目录名（时间戳_房间号）
   };
 
   function setSessionFromUrl(url) {
@@ -177,9 +183,10 @@
     void dbPut(STORE_SESSION, { key: 'segments', value: state.segments });
   }
 
-  // 断流处理：关闭当前段 → 若 autoRetry 且仍在录制 → 请求新 URL + 兜底重试
+  // 断流处理：关闭当前段 + writer → 若 autoRetry 且仍在录制 → 请求新 URL + 兜底重试
   function onStreamBroken(reason) {
     clearFlvRetry();
+    void closeVideoWriter(); // v4.0：完成当前段文件
     closeSegment();
     flvStream.reader = null;
     flvStream.controller = null;
@@ -204,6 +211,122 @@
       forwardToContent({ type: 'req-flv-url' });
       scheduleFlvRetry();
     });
+  }
+
+  // ================= v4.0 通道与文件直写 =================
+  // 判定当前可用通道：输出目录已授权 → direct（FSA 直写）；否则 → download（chrome.downloads 兜底）
+  async function getDirChannel() {
+    try {
+      const dirRow = await dbGet(STORE_DIR, 'outputDir');
+      const dirHandle = dirRow && dirRow.handle ? dirRow.handle : null;
+      if (!dirHandle) return { ch: 'download', dir: null, dirName: '' };
+      let perm = 'prompt';
+      try { perm = await dirHandle.queryPermission({ mode: 'readwrite' }); } catch (e) { perm = 'prompt'; }
+      if (perm === 'granted') return { ch: 'direct', dir: dirHandle, dirName: dirRow.name || '' };
+      return { ch: 'download', dir: dirHandle, dirName: dirRow.name || '' };
+    } catch (e) {
+      return { ch: 'download', dir: null, dirName: '' };
+    }
+  }
+
+  function segDirNameFor(ms) {
+    return `${bgStampOf(ms)}_${state.roomId || 'room'}`;
+  }
+
+  // 打开视频文件（FSA 直写）；失败返回 false → 上层切 downloads
+  async function openVideoWriter(subDirName) {
+    const ch = await getDirChannel();
+    if (ch.ch !== 'direct' || !ch.dir) return false;
+    try {
+      const dir = await ch.dir.getDirectoryHandle(subDirName, { create: true });
+      const fh = await dir.getFileHandle('video.flv', { create: true });
+      const w = await fh.createWritable();
+      flvStream.writer = w;
+      flvStream.directOk = true;
+      flvStream.segDirName = subDirName;
+      state.channel = 'direct';
+      return true;
+    } catch (e) {
+      console.log('[xhs-rec] FSA 直写打开失败，切浏览器下载：', (e && e.message) || e);
+      flvStream.writer = null;
+      flvStream.directOk = false;
+      state.channel = 'download';
+      return false;
+    }
+  }
+
+  // 关闭当前 writer（完成当前段文件）
+  async function closeVideoWriter() {
+    const w = flvStream.writer;
+    flvStream.writer = null;
+    flvStream.directOk = false;
+    if (w) {
+      try { await w.close(); } catch (e) { /* ignore */ }
+    }
+  }
+
+  // 一次性触发浏览器下载兜底（video.flv 或评论文件，段目录结构一致）
+  function downloadViaBrowser(filename, url) {
+    try {
+      chrome.downloads.download({
+        url,
+        filename,
+        conflictAction: 'uniquify'
+      });
+      return true;
+    } catch (e) {
+      console.log('[xhs-rec] downloads 兜底失败：', (e && e.message) || e);
+      return false;
+    }
+  }
+
+  // v4.0：评论文件补写（停止时调用；FSA 直写目录 / downloads 兜底）
+  async function writeCommentsFiles(seg, comments) {
+    if (!comments || comments.length === 0) return 0;
+    const subDirName = segDirNameOf(seg);
+    const parts = [
+      ['comments.jsonl', new Blob([comments.map((c) => JSON.stringify({
+        relative_ms: c.relative_ms, capture_time_ms: c.capture_time_ms, server_time: c.server_time,
+        room_id: state.roomId || 'room', msg_id: c.msg_id, comment_id: c.comment_id,
+        nickname: c.nickname, user_id: c.user_id, text: c.text
+      })).join('\n')], { type: 'application/x-ndjson' })],
+      ['comments.ass', new Blob([bgBuildAss(comments)], { type: 'text/plain' })],
+      ['comments.srt', new Blob([bgBuildSrt(comments)], { type: 'text/plain' })]
+    ];
+    let written = 0;
+    if (state.channel === 'direct') {
+      try {
+        const ch = await getDirChannel();
+        if (ch.ch === 'direct' && ch.dir) {
+          const dir = await ch.dir.getDirectoryHandle(subDirName, { create: true });
+          for (const [name, blob] of parts) {
+            const fh = await dir.getFileHandle(name, { create: true });
+            const w = await fh.createWritable();
+            await w.write(blob);
+            await w.close();
+            written += 1;
+          }
+          return written;
+        }
+      } catch (e) {
+        // 回落到 downloads
+      }
+    }
+    for (const [name, blob] of parts) {
+      let url = '';
+      try {
+        url = URL.createObjectURL(blob);
+        if (downloadViaBrowser(`${subDirName}/${name}`, url)) written += 1;
+      } catch (e) { /* ignore */ }
+      finally {
+        if (url) { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }
+      }
+    }
+    return written;
+  }
+
+  function segDirNameOf(seg) {
+    return `${bgStampOf(seg && seg.startedAt ? seg.startedAt : Date.now())}_${state.roomId || 'room'}`;
   }
 
   async function startFlvStream(url) {
@@ -231,6 +354,27 @@
     state.flvUrl = url;
     state.streamActive = true;
     void dbPut(STORE_SESSION, { key: 'flvUrl', value: url });
+
+    // v4.0：当前段目录名（时间戳_房间号）→ 优先 FSA 直写，失败走浏览器下载
+    const subName = segDirNameFor(currentSegment() ? currentSegment().startedAt : Date.now());
+    const ch = await getDirChannel();
+    if (ch.ch === 'direct') {
+      const ok = await openVideoWriter(subName);
+      if (ok) {
+        state.channel = 'direct';
+      } else {
+        state.channel = 'download';
+      }
+    } else {
+      state.channel = 'download';
+    }
+    if (state.channel === 'download') {
+      // 兜底通道：浏览器自行下载（不建立本地流，避免双重拉流；监测交给 downloads.onChanged）
+      console.log('[xhs-rec] 使用浏览器下载通道：' + subName + '/video.flv');
+      downloadViaBrowser(subName + '/video.flv', url);
+      flvStream.downloading = false;
+      return;
+    }
 
     const controller = new AbortController();
     flvStream.controller = controller;
@@ -263,21 +407,15 @@
           state.bytes += value.byteLength;
           const seq = flvStream.seq++;
           const seg = currentSegment();
-          const segId = state.currentSegId || 'seg-main';
           if (seg) {
             seg.bytes += value.byteLength;
             seg.chunkCount += 1;
           }
-          const rec = {
-            key: state.sessionId + ':' + segId + ':' + seq,
-            sessionId: state.sessionId,
-            segId,
-            seq,
-            ts: Date.now(),   // v3.8：每块时间戳（导出时用于恢复段开始时间）
-            data: value
-          };
-          // 写入 IndexedDB（二进制原生支持，不经过消息）
-          void idbPutChunk(rec);
+          // v4.0：流式直写硬盘（await = 背压，内存恒定）；不再进 IndexedDB
+          if (flvStream.writer) {
+            await flvStream.writer.write(value);
+            state.writtenBytes += value.byteLength;
+          }
         }
       }
     } catch (e) {
@@ -285,6 +423,7 @@
       flvStream.reader = null;
       flvStream.controller = null;
       flvStream.downloading = false;
+      await closeVideoWriter(); // 完成当前段文件
       if (e && e.name === 'AbortError') {
         // 主动中止（切新流/停止/record 重置），不算断流
         state.streamActive = false;
@@ -298,6 +437,7 @@
     flvStream.reader = null;
     flvStream.controller = null;
     flvStream.downloading = false;
+    await closeVideoWriter(); // 自然结束 → 完成当前段文件
 
     // 流自然结束（done）且仍在录制 → 按断流处理（自动重试）
     if (state.recording) {
@@ -371,7 +511,18 @@
     }
     flvStream.reader = null;
     flvStream.downloading = false;
+    // v4.0：关闭 writer 完成当前段文件
+    await closeVideoWriter();
   }
+
+  // v4.0：浏览器下载兜底通道监测（中断 → 自动重试）
+  chrome.downloads.onChanged.addListener((delta) => {
+    if (!state.recording || state.channel !== 'download') return;
+    if (delta.state && delta.state.current === 'interrupted') {
+      console.log('[xhs-rec] 浏览器下载中断，自动重试...');
+      scheduleFlvRetry();
+    }
+  });
 
   // ================= v3.8 无流看门狗：30s 无数据 → 强制刷新页面重新抓流 =================
   // 播放器断流后不自动重连 + 旧 URL 签名失效 → 仅靠重试旧 URL 永远恢复不了。
@@ -383,6 +534,8 @@
     streamWatchTimer = setInterval(() => {
       if (!state.recording) return;
       if (!state.autoRetry) return; // 关闭自动重试：不刷新
+      // v4.0：浏览器下载兜底通道由 downloads.onChanged 驱动，不需要页面刷新看门狗
+      if (state.channel === 'download') return;
       // 数据正在流动 → 无需处理
       if (flvStream.downloading && Date.now() - flvStream.lastDataAt < STALL_TIMEOUT) return;
       const lastData = state.lastDataMs || state.startedAt || Date.now();
@@ -481,6 +634,8 @@
         state.sessionId = 's-' + state.startedAt + '-' + Math.random().toString(36).slice(2, 8);
         state.lastDataMs = 0;
         state.lastReloadAt = 0;
+        state.writtenBytes = 0;   // v4.0
+        state.channel = 'direct'; // v4.0
         // v3.8：新会话绝不清理旧数据（数据永不丢失）——旧会话数据保留到导出成功才按 session 删除
         if (state.segments.length > 0) persistSegments();
         state.segments = [];
@@ -536,7 +691,9 @@
           flvUrl: state.flvUrl,
           streamActive: state.streamActive,
           autoRetry: state.autoRetry,
-          segmentCount: state.segments.length
+          segmentCount: state.segments.length,
+          channel: state.channel,
+          writtenBytes: state.writtenBytes
         });
         break;
 
@@ -547,7 +704,7 @@
         break;
 
       case 'stop-export':
-        // popup 请求停止并落库统计：background 直接停流/停状态，返回真实落库数据，由 popup 负责写盘
+        // popup 请求停止：停流/关 writer（当前段文件已落盘）→ 补写各段评论文件 → 返回统计
         void (async () => {
           state.recording = false;
           state.endedAt = Date.now();
@@ -556,19 +713,35 @@
           forwardToContent({ type: 'stop' }, message.tabId);
           await stopFlvStream();
           closeSegment();
-          // 等最后一波写入落库（最多 800ms）
+          persistSegments();
+          // 等最后一波评论落库
           await new Promise((r) => setTimeout(r, 800));
-          const chunks = await dbGetAll(STORE_CHUNKS);
-          const comments = await dbGetAll(STORE_COMMENTS);
-          const totalBytes = chunks.reduce((acc, c) => acc + (c.data ? (c.data.byteLength || 0) : 0), 0);
+          // v4.0：评论补写——按段分组写入各段目录（video.flv 已实时落盘）
+          let commentFiles = 0;
+          try {
+            const allComments = await dbGetAll(STORE_COMMENTS);
+            const segList = state.segments.slice();
+            if (allComments.length > 0) {
+              for (const seg of segList) {
+                const segComments = allComments.filter((c) => c.segId === seg.segId);
+                if (segComments.length > 0) {
+                  commentFiles += await writeCommentsFiles(seg, segComments);
+                }
+              }
+            }
+          } catch (e) {
+            console.log('[xhs-rec] 评论补写失败（评论已保留在库中）：', (e && e.message) || e);
+          }
           void dbPut(STORE_SESSION, { key: 'recording', value: false });
           void dbPut(STORE_SESSION, { key: 'endedAt', value: state.endedAt });
           sendResponse({
             ok: true,
             recording: false,
-            chunkCount: chunks.length,
-            commentCount: comments.length,
-            bytes: totalBytes,
+            bytes: state.writtenBytes,
+            commentCount: state.commentCount,
+            writtenBytes: state.writtenBytes,
+            channel: state.channel,
+            commentFiles,
             startedAt: state.startedAt,
             endedAt: state.endedAt,
             roomId: state.roomId,
