@@ -1,0 +1,452 @@
+// xhs-live-recorder - popup.js
+// 唯一操作界面 + 唯一写盘上下文（v3.4）：
+// 停止并导出 → background.stop-export 落库统计 → popup 读 IndexedDB（同 origin）
+// → requestPermission（本次用户手势）→ 建 时间戳_房间号 目录 → 写 video.flv + comments.*
+const $ = (id) => document.getElementById(id);
+
+let currentTabId = null;
+let stat = null;            // 最近一次录制统计（用于导出）
+let currentUrl = '';
+
+const BG = 'xhs-live-recorder-bg';
+const NS = 'xhs-live-recorder';
+
+// ---------- 工具 ----------
+function fmtBytes(n) {
+  if (!n) return '0 B';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + ' MB';
+  return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+}
+
+function fmtDuration(ms) {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
+  const p = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${p(h)}:${p(m)}:${p(s)}` : `${p(m)}:${p(s)}`;
+}
+
+function isLivestreamUrl(url) {
+  return /^https?:\/\/[^/]*xiaohongshu\.com\/livestream\//i.test(url || '');
+}
+
+function sendBg(message) {
+  return new Promise((resolve) => {
+    try {
+      chrome.runtime.sendMessage({ target: BG, ...message }, (resp) => {
+        if (chrome.runtime.lastError) resolve(null);
+        else resolve(resp);
+      });
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+function sendToContent(message) {
+  return new Promise((resolve) => {
+    if (!currentTabId) return resolve(null);
+    try {
+      chrome.tabs.sendMessage(currentTabId, { target: NS, ...message }, (resp) => {
+        if (chrome.runtime.lastError) resolve(null);
+        else resolve(resp);
+      });
+    } catch (e) {
+      resolve(null);
+    }
+  });
+}
+
+// ---------- 渲染 ----------
+let lastState = null;
+function renderState(state) {
+  lastState = state;
+  const recording = !!(state && state.recording);
+
+  const recState = $('recState');
+  recState.textContent = recording ? '● 录制中' : '未开始';
+  recState.style.color = recording ? '#e02a3f' : '#9a6a70';
+
+  $('room').textContent = (state && state.roomId) || '-';
+  const durMs = recording && state && state.startedAt
+    ? Date.now() - state.startedAt
+    : (state && state.endedAt && state.startedAt ? state.endedAt - state.startedAt : 0);
+  $('duration').textContent = fmtDuration(durMs);
+  $('bytes').textContent = fmtBytes((state && state.bytes) || 0);
+  $('count').textContent = String((state && state.commentCount) || 0);
+  $('flv').textContent = (state && state.flvUrl) || (recording ? '等待捕获...' : '未开始');
+
+  const btn = $('toggleBtn');
+  if (recording) {
+    btn.textContent = '停止并导出';
+    btn.classList.remove('primary');
+    btn.classList.add('secondary');
+  } else {
+    btn.textContent = '开始录制';
+    btn.classList.add('primary');
+    btn.classList.remove('secondary');
+  }
+  btn.disabled = false;
+
+  const status = $('status');
+  if (!isLivestreamUrl(state && state.url)) {
+    status.textContent = '未检测到直播间页面，请先打开小红书直播间';
+    status.className = 'status err';
+    btn.disabled = true;
+  } else if (recording) {
+    status.textContent = '正在录制中...';
+    status.className = 'status rec';
+  } else {
+    status.textContent = '就绪';
+    status.className = 'status';
+  }
+}
+
+// ---------- 刷新状态 ----------
+async function refresh() {
+  const tabs = await new Promise((resolve) => {
+    chrome.tabs.query({ active: true, currentWindow: true }, resolve);
+  });
+  const tab = tabs && tabs[0];
+  if (!tab) {
+    currentTabId = null;
+    $('page').textContent = '无法获取标签页';
+    $('url').textContent = '-';
+    renderState(null);
+    return;
+  }
+  currentTabId = tab.id;
+  currentUrl = tab.url || '';
+  $('page').textContent = isLivestreamUrl(tab.url) ? '小红书直播间' : '非直播间页面';
+  $('url').textContent = tab.url || '-';
+
+  const state = await sendBg({ type: 'get-state' });
+  if (state && state.ok) {
+    if (!state.roomId && tab.url) {
+      const g = await sendBg({ type: 'guess-room', url: tab.url });
+      if (g && g.ok) state.roomId = g.roomId;
+    }
+    if (!state.url) state.url = tab.url;
+    renderState(state);
+  } else {
+    renderState(null);
+  }
+}
+
+// ---------- 扩展 IndexedDB（popup 与 background 同 origin，直接共享） ----------
+const DIR_DB = 'xhs-live-recorder-bg';
+const DIR_STORE = 'output-dir';
+const DIR_CHUNKS = 'chunks';
+const DIR_COMMENTS = 'comments';
+const DIR_SESSION = 'session';
+let dirDbPromise = null;
+
+// 注意：popup 与 background 共用同一 DB（xhs-live-recorder-bg）：
+// 版本号必须与 background.js 的 DB_VERSION 一致（当前 3），且 onupgradeneeded 必须创建全部 4 个 store。
+function openDirDb() {
+  if (dirDbPromise) return dirDbPromise;
+  dirDbPromise = new Promise((resolve, reject) => {
+    const req = indexedDB.open(DIR_DB, 3);
+    req.onupgradeneeded = () => {
+      const d = req.result;
+      if (!d.objectStoreNames.contains(DIR_CHUNKS)) {
+        const s = d.createObjectStore(DIR_CHUNKS, { keyPath: 'key' });
+        s.createIndex('sessionId', 'sessionId', { unique: false });
+      }
+      if (!d.objectStoreNames.contains(DIR_COMMENTS)) {
+        d.createObjectStore(DIR_COMMENTS, { keyPath: 'id', autoIncrement: true });
+      }
+      if (!d.objectStoreNames.contains(DIR_SESSION)) {
+        d.createObjectStore(DIR_SESSION, { keyPath: 'key' });
+      }
+      if (!d.objectStoreNames.contains(DIR_STORE)) {
+        d.createObjectStore(DIR_STORE, { keyPath: 'key' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+  return dirDbPromise;
+}
+
+function dbGetAll(storeName) {
+  return openDirDb().then((d) => new Promise((resolve, reject) => {
+    const tx = d.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+function dbGet(storeName, key) {
+  return openDirDb().then((d) => new Promise((resolve, reject) => {
+    const tx = d.transaction(storeName, 'readonly');
+    const req = tx.objectStore(storeName).get(key);
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }));
+}
+
+async function saveDirHandle(handle, name) {
+  const d = await openDirDb();
+  return new Promise((resolve, reject) => {
+    const tx = d.transaction(DIR_STORE, 'readwrite');
+    tx.objectStore(DIR_STORE).put({ key: 'outputDir', handle, name, updatedAt: Date.now() });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function readDirName() {
+  try {
+    const row = await dbGet(DIR_STORE, 'outputDir');
+    return row ? row.name || '' : '';
+  } catch (e) {
+    return '';
+  }
+}
+
+// ---------- 导出文件内容生成 ----------
+function stampOf(ms) {
+  const d = new Date(ms || Date.now());
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function buildAss(comments, roomId) {
+  const esc = (t) => String(t)
+    .replace(/\\/g, '\\\\')
+    .replace(/\{/g, '\\{')
+    .replace(/\}/g, '\\}')
+    .replace(/\n/g, '\\N');
+  const lines = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'Collisions: Normal',
+    'PlayResX: 1080',
+    'PlayResY: 1920',
+    'WrapStyle: 2',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    'Style: Danmaku,Microsoft YaHei,42,&H00FFFFFF,&H00FFFFFF,&H00324146,&H66000000,0,0,0,0,100,100,0,0,1,2.4,0,7,0,0,0,1',
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+  ];
+  for (const c of comments) {
+    const startMs = Math.max(0, c.relative_ms || 0);
+    lines.push(`Dialogue: 0,${assTime(startMs)},${assTime(startMs + 8000)},Danmaku,,0,0,0,,{\\move(1080,140,-600,140)}${esc(c.text)}`);
+  }
+  return lines.join('\n');
+}
+
+function assTime(ms) {
+  const total = Math.floor(ms);
+  const h = Math.floor(total / 3600000);
+  const m = Math.floor((total % 3600000) / 60000);
+  const s = Math.floor((total % 60000) / 1000);
+  const cs = Math.floor((total % 1000) / 10);
+  const p = (n, w) => String(n).padStart(w, '0');
+  return `${p(h, 1)}:${p(m, 2)}:${p(s, 2)}.${p(cs, 2)}`;
+}
+
+function buildSrt(comments) {
+  const lines = [];
+  let i = 1;
+  for (const c of comments) {
+    const startMs = Math.max(0, c.relative_ms || 0);
+    const who = c.nickname ? `${c.nickname}: ` : '';
+    lines.push(String(i), `${srtTime(startMs)} --> ${srtTime(startMs + 3000)}`, `${who}${c.text}`, '');
+    i += 1;
+  }
+  return lines.join('\n');
+}
+
+function srtTime(ms) {
+  const total = Math.floor(ms);
+  const h = Math.floor(total / 3600000);
+  const m = Math.floor((total % 3600000) / 60000);
+  const s = Math.floor((total % 60000) / 1000);
+  const ms2 = total % 1000;
+  const p = (n, w) => String(n).padStart(w, '0');
+  return `${p(h, 2)}:${p(m, 2)}:${p(s, 2)},${p(ms2, 3)}`;
+}
+
+// ---------- 导出（popup 内执行写盘，此处有用户手势上下文） ----------
+async function exportToDir(dirHandle, subName, chunks, comments, roomId, onProgress) {
+  const fileParts = [];
+  if (chunks.length > 0) {
+    const blob = new Blob(chunks.map((c) => c.data), { type: 'video/x-flv' });
+    fileParts.push(['video.flv', blob]);
+  }
+  if (comments.length > 0) {
+    const room = roomId || 'room';
+    const jsonl = comments.map((c) => JSON.stringify({
+      relative_ms: c.relative_ms,
+      capture_time_ms: c.capture_time_ms,
+      server_time: c.server_time,
+      room_id: room,
+      msg_id: c.msg_id,
+      comment_id: c.comment_id,
+      nickname: c.nickname,
+      user_id: c.user_id,
+      text: c.text
+    })).join('\n');
+    fileParts.push(['comments.jsonl', new Blob([jsonl], { type: 'application/x-ndjson' })]);
+    fileParts.push(['comments.ass', new Blob([buildAss(comments, room)], { type: 'text/plain' })]);
+    fileParts.push(['comments.srt', new Blob([buildSrt(comments)], { type: 'text/plain' })]);
+  }
+
+  if (fileParts.length === 0) return { ok: true, written: 0, reason: 'no-data' };
+
+  // 目录级权限：query → 未授予则 request（在当前用户手势内）
+  let perm = await dirHandle.queryPermission({ mode: 'readwrite' });
+  if (perm !== 'granted') {
+    perm = await dirHandle.requestPermission({ mode: 'readwrite' });
+  }
+  if (perm !== 'granted') {
+    return { ok: false, error: 'permission-denied', partCount: fileParts.length };
+  }
+
+  try {
+    const dir = await dirHandle.getDirectoryHandle(subName, { create: true });
+    let written = 0;
+    for (const [fileName, blob] of fileParts) {
+      const fh = await dir.getFileHandle(fileName, { create: true });
+      const w = await fh.createWritable();
+      if (onProgress) onProgress(fileName);
+      await w.write(blob);
+      await w.close();
+      written += 1;
+      if (onProgress) onProgress(null, written, fileParts.length);
+    }
+    return { ok: true, written, subName };
+  } catch (e) {
+    return { ok: false, error: (e && e.message) || String(e), partCount: fileParts.length };
+  }
+}
+
+async function doExportFromPopup(stat) {
+  const exportEl = $('exportStatus');
+  const statusEl = $('status');
+  exportEl.style.display = 'block';
+  const setExport = (t, isErr) => {
+    exportEl.textContent = t;
+    exportEl.style.color = isErr ? '#c0392b' : '#e02a3f';
+  };
+
+  // v3.5：防御性兜底——统计对象缺失时给出明确提示而非 TypeError
+  if (!stat || typeof stat !== 'object') {
+    setExport('统计数据缺失，请先开始录制再停止导出', true);
+    statusEl.className = 'status err';
+    return false;
+  }
+
+  setExport('正在读取录制数据...', false);
+  const [chunks, comments] = await Promise.all([dbGetAll(DIR_CHUNKS), dbGetAll(DIR_COMMENTS)]);
+  if (chunks.length === 0 && comments.length === 0) {
+    setExport('没有可导出的数据（请确认主播在直播、录制已捕获流/评论）', true);
+    statusEl.className = 'status err';
+    return false;
+  }
+
+  // 输出目录句柄
+  const dirRow = await dbGet(DIR_STORE, 'outputDir');
+  const dirHandle = dirRow && dirRow.handle ? dirRow.handle : null;
+  const dirName = dirRow ? dirRow.name || '' : '';
+  if (!dirHandle) {
+    setExport('未选择输出目录，请先点「选择」选一个文件夹', true);
+    statusEl.className = 'status err';
+    return false;
+  }
+
+  const roomId = stat.roomId || (() => {
+    const m = (currentUrl || '').match(/\/livestream\/([^/?#]+)/);
+    return m ? m[1] : 'room';
+  })();
+  const subDir = `${stampOf(stat.startedAt)}_${roomId}`;
+
+  setExport('正在写入输出目录（请保持弹窗打开）...', false);
+  const result = await exportToDir(dirHandle, subDir, chunks, comments, roomId, (fileName, done, total) => {
+    if (fileName) setExport(`正在写入 ${fileName} ...`, false);
+    else if (done) setExport(`进度 ${done}/${total} 个文件...`, false);
+  });
+
+  if (result.ok && result.written > 0) {
+    setExport(`导出完成：${result.written} 个文件已写入 ${dirName}\\${subDir}\\`, false);
+    statusEl.textContent = '导出完成';
+    statusEl.className = 'status rec';
+    await sendBg({ type: 'clear-data' });
+    return true;
+  }
+  if (result.ok && result.reason === 'no-data') {
+    setExport('没有可导出的数据（可能未捕获到流/评论）', true);
+    statusEl.className = 'status err';
+    return false;
+  }
+  setExport(result.error === 'permission-denied'
+    ? '输出目录授权失败：请重新点「选择文件夹」授权后再试'
+    : ('导出失败：' + (result.error || '未知错误')), true);
+  statusEl.className = 'status err';
+  return false;
+}
+
+// ---------- 事件 ----------
+$('toggleBtn').addEventListener('click', async () => {
+  const btn = $('toggleBtn');
+  btn.disabled = true;
+  const state = await sendBg({ type: 'get-state' });
+  const recording = !!(state && state.recording);
+  if (recording) {
+    // 停止并导出（全部在 popup 上下文）
+    stat = state;
+    currentUrl = (state && state.url) || '';
+    const stopResp = await sendBg({ type: 'stop-export', tabId: currentTabId });
+    if (stopResp && stopResp.ok) {
+      stat = { ...stat, ...stopResp };
+    }
+    await doExportFromPopup(stat);
+  } else {
+    // 开始录制：清空导出状态显示
+    const exportEl = $('exportStatus');
+    if (exportEl) { exportEl.style.display = 'none'; exportEl.textContent = ''; }
+    await sendBg({ type: 'start', tabId: currentTabId });
+    const status = $('status');
+    status.textContent = '已开始录制';
+    status.className = 'status rec';
+  }
+  setTimeout(refresh, 700);
+});
+
+$('pickDirBtn').addEventListener('click', async () => {
+  try {
+    const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+    // 句柄直接写扩展 IndexedDB（popup 与 background 同 origin 共享），不走消息序列化
+    await saveDirHandle(handle, handle.name || 'output');
+    $('outdir').textContent = handle.name || 'output';
+    const status = $('status');
+    status.textContent = `输出目录已设为：${handle.name || 'output'}`;
+    status.className = 'status rec';
+  } catch (e) {
+    if (e && e.name !== 'AbortError') {
+      $('status').textContent = '选择目录失败：' + (e.message || e);
+      $('status').className = 'status err';
+    }
+  }
+});
+
+// ---------- 初始化 ----------
+setInterval(refresh, 1000);
+refresh();
+refreshOutDir();
+
+// 输出目录显示（直接读扩展 IndexedDB）
+async function refreshOutDir() {
+  const name = await readDirName();
+  $('outdir').textContent = name || '未选择（导出为浏览器下载）';
+}

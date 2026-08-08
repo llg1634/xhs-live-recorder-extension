@@ -1,0 +1,169 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>小红书直播录制器</title>
+    <style>
+      :root {
+        --red: #e02a3f;
+        --red-deep: #c11f33;
+        --red-soft: #ffeef0;
+        --bg: #fffaf8;
+        --ink: #2b1d1d;
+        --muted: #9a6a70;
+        --line: #f0d5d9;
+      }
+      * { box-sizing: border-box; }
+      body {
+        width: 360px;
+        margin: 0;
+        padding: 16px;
+        color: var(--ink);
+        background: var(--bg);
+        font: 13px/1.45 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      h1 {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 12px;
+        font-size: 16px;
+        font-weight: 800;
+        color: var(--red);
+      }
+      h1 .dot {
+        width: 10px; height: 10px; border-radius: 50%;
+        background: linear-gradient(135deg, #ff2442, #d7193f);
+        box-shadow: 0 2px 8px rgba(255, 36, 66, 0.5);
+      }
+      .card {
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: #ffffff;
+        padding: 12px 14px;
+        margin-bottom: 10px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 5px 0;
+        font-size: 12.5px;
+      }
+      .row .k { color: var(--muted); flex-shrink: 0; }
+      .row .v { text-align: right; word-break: break-all; overflow-wrap: anywhere; }
+      .row .v.strong { font-weight: 750; color: var(--red-deep); }
+      .url {
+        margin-top: 4px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--red-soft);
+        color: #8c2b38;
+        font-size: 11.5px;
+        word-break: break-all;
+        line-height: 1.5;
+      }
+      .status {
+        margin-top: 4px;
+        min-height: 18px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .status.rec { color: var(--red); font-weight: 700; }
+      .status.err { color: #c0392b; }
+      .actions { display: flex; gap: 10px; margin-top: 4px; }
+      button {
+        flex: 1;
+        min-height: 40px;
+        border: 0;
+        border-radius: 12px;
+        font: inherit;
+        font-weight: 750;
+        cursor: pointer;
+      }
+      button.primary {
+        color: #fff;
+        background: linear-gradient(135deg, #ff2442, #d7193f);
+        box-shadow: 0 8px 20px rgba(255, 36, 66, 0.3);
+      }
+      button.primary:disabled { opacity: 0.55; cursor: wait; }
+      button.secondary {
+        color: #8c2b38;
+        background: #f6e3e6;
+      }
+      button.secondary:disabled { opacity: 0.55; cursor: wait; }
+      .dirrow {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      .dirrow .dirname {
+        flex: 1;
+        min-width: 0;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--red-soft);
+        color: #8c2b38;
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .dirrow button {
+        flex: 0 0 auto;
+        min-height: 34px;
+        padding: 0 12px;
+        border-radius: 10px;
+      }
+      .hint {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px dashed var(--line);
+        color: var(--muted);
+        font-size: 11.5px;
+        line-height: 1.7;
+      }
+      .hint code { background: var(--red-soft); border-radius: 5px; padding: 1px 5px; color: #8c2b38; }
+    </style>
+  </head>
+  <body>
+    <h1><span class="dot"></span>小红书直播录制</h1>
+
+    <div class="card">
+      <div class="row"><span class="k">当前页面</span><span class="v" id="page">检测中...</span></div>
+      <div class="url" id="url">-</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><span class="k">录制状态</span><span class="v strong" id="recState">未开始</span></div>
+      <div class="row"><span class="k">直播间</span><span class="v" id="room">-</span></div>
+      <div class="row"><span class="k">时长</span><span class="v" id="duration">00:00</span></div>
+      <div class="row"><span class="k">数据量</span><span class="v" id="bytes">0 B</span></div>
+      <div class="row"><span class="k">评论数</span><span class="v strong" id="count">0</span></div>
+      <div class="row"><span class="k">视频流</span><span class="v" id="flv">等待捕获...</span></div>
+      <div class="status" id="status">就绪</div>
+      <div class="status" id="exportStatus" style="display:none; color:#e02a3f; font-weight:700;"></div>
+    </div>
+
+    <div class="card">
+      <div class="row"><span class="k">输出目录</span></div>
+      <div class="dirrow">
+        <span class="dirname" id="outdir">未选择（导出为浏览器下载）</span>
+        <button id="pickDirBtn" class="secondary">选择</button>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="toggleBtn" class="primary">开始录制</button>
+    </div>
+
+    <div class="hint">
+      开始后插件自动捕获当前直播间 FLV 流与真实评论；点「停止并导出」后写入所选目录下的
+      <code>时间戳_房间号/</code> 文件夹（<code>video.flv</code>、<code>comments.ass</code>、<code>comments.srt</code>、<code>comments.jsonl</code>）。
+      首次导出若弹出"访问文件夹"授权请允许；写入期间请保持弹窗打开。
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
