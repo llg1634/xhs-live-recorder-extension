@@ -125,6 +125,26 @@
         line-height: 1.7;
       }
       .hint code { background: var(--red-soft); border-radius: 5px; padding: 1px 5px; color: #8c2b38; }
+      .optrow label.opt {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 700;
+        cursor: pointer;
+        user-select: none;
+      }
+      .optrow input[type="checkbox"] {
+        width: 16px;
+        height: 16px;
+        accent-color: var(--red);
+        cursor: pointer;
+      }
+      .optdesc {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 11.5px;
+        line-height: 1.6;
+      }
     </style>
   </head>
   <body>
@@ -141,6 +161,7 @@
       <div class="row"><span class="k">时长</span><span class="v" id="duration">00:00</span></div>
       <div class="row"><span class="k">数据量</span><span class="v" id="bytes">0 B</span></div>
       <div class="row"><span class="k">评论数</span><span class="v strong" id="count">0</span></div>
+      <div class="row"><span class="k">分段</span><span class="v" id="segCount">-</span></div>
       <div class="row"><span class="k">视频流</span><span class="v" id="flv">等待捕获...</span></div>
       <div class="status" id="status">就绪</div>
       <div class="status" id="exportStatus" style="display:none; color:#e02a3f; font-weight:700;"></div>
@@ -154,6 +175,14 @@
       </div>
     </div>
 
+    <div class="card optrow">
+      <label class="opt">
+        <input type="checkbox" id="autoRetry" checked>
+        <span>断流自动重试（分段保存，不拼接）</span>
+      </label>
+      <div class="optdesc">直播中断流超过 10 秒自动重新拉流，每次重连成功生成新的时间戳文件夹</div>
+    </div>
+
     <div class="actions">
       <button id="toggleBtn" class="primary">开始录制</button>
     </div>
@@ -161,6 +190,7 @@
     <div class="hint">
       开始后插件自动捕获当前直播间 FLV 流与真实评论；点「停止并导出」后写入所选目录下的
       <code>时间戳_房间号/</code> 文件夹（<code>video.flv</code>、<code>comments.ass</code>、<code>comments.srt</code>、<code>comments.jsonl</code>）。
+      断流超过 10 秒会自动重试，每次重连成功生成新的时间段文件夹（不拼接）。
       首次导出若弹出"访问文件夹"授权请允许；写入期间请保持弹窗打开。
     </div>
 

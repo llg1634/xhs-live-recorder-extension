@@ -98,8 +98,16 @@
     commentCount: 0,
     flvUrl: '',
     streamActive: false,
-    sessionId: ''
+    sessionId: '',
+    autoRetry: true,            // v3.7：断流自动重试（popup 写入 chrome.storage.local，启动时读取）
+    segments: [],               // v3.7：分段列表 [{segId,startedAt,endedAt,url,bytes,chunkCount}]
+    currentSegId: ''            // v3.7：当前分段
   };
+
+  // 断流判定阈值：10 秒无新数据视为断流（网络抖动 2~3 秒不误判）
+  const STALL_TIMEOUT = 10000;
+  const STALL_CHECK_MS = 4000;
+  const RETRY_BACKOFF_MS = 5000;
 
   // FLV 拉流状态（background 直接 fetch，绕开消息序列化）
   const flvStream = {
@@ -109,7 +117,10 @@
     activeUrl: '',
     downloading: false,
     retryTimer: null,
-    lastUrlChange: 0
+    lastUrlChange: 0,
+    lastDataAt: 0,      // v3.7：最后读到数据的时间（断流判定）
+    gotData: false,     // v3.7：当前段是否读到过数据（无数据的重试不产生新段）
+    stallTimer: null    // v3.7：无数据心跳检测
   };
 
   function setSessionFromUrl(url) {
@@ -120,7 +131,7 @@
     }
   }
 
-  // ================= FLV 拉流（background 直连） =================
+  // ================= FLV 拉流（background 直连，v3.7 分段 + 断流自动重试） =================
   function flvHeaders() {
     return {
       'Referer': 'https://www.xiaohongshu.com/',
@@ -129,13 +140,79 @@
     };
   }
 
+  // 打开新分段（上一段有数据才产生新段；首段由 record-started 创建）
+  function openSegment(url) {
+    const segId = 'seg-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6);
+    state.currentSegId = segId;
+    state.segments.push({
+      segId,
+      startedAt: Date.now(),
+      endedAt: 0,
+      url: url || '',
+      bytes: 0,
+      chunkCount: 0
+    });
+    return segId;
+  }
+
+  function currentSegment() {
+    return state.segments[state.segments.length - 1] || null;
+  }
+
+  function closeSegment() {
+    const seg = currentSegment();
+    if (seg && !seg.endedAt) seg.endedAt = Date.now();
+  }
+
+  // 断流处理：关闭当前段 → 若 autoRetry 且仍在录制 → 请求新 URL + 兜底重试
+  function onStreamBroken(reason) {
+    clearFlvRetry();
+    closeSegment();
+    flvStream.reader = null;
+    flvStream.controller = null;
+    flvStream.downloading = false;
+    state.streamActive = false;
+    if (!state.recording) return;
+    console.log('[xhs-rec] FLV 断流(' + reason + ')，当前段已关闭');
+    // 断流时实时读取用户设置（录制中切换也生效）
+    chrome.storage.local.get('autoRetry').then((pref) => {
+      state.autoRetry = pref.autoRetry !== false; // 默认开启
+      if (!state.autoRetry) {
+        console.log('[xhs-rec] 自动重试已关闭，停止等待');
+        return;
+      }
+      // 通知页面重新上报最新 FLV URL（播放器重连会产生新签名请求，hook 会捕获）
+      forwardToContent({ type: 'req-flv-url' });
+      // 兜底：周期性用已知 URL 重试（成功读到数据则自动开新段）
+      scheduleFlvRetry();
+    }).catch(() => {
+      forwardToContent({ type: 'req-flv-url' });
+      scheduleFlvRetry();
+    });
+  }
+
   async function startFlvStream(url) {
     // 只有录制中才允许拉流
     if (!state.recording || !url) return;
     // 同一 URL 已在下载中 → 跳过
     if (flvStream.downloading && flvStream.activeUrl === url) return;
 
-    await stopFlvStream(); // 中断旧的（切换清晰度/重新触发）
+    await stopFlvStream(); // 中断旧的（切换清晰度/重新触发/断流重试）
+
+    // v3.7 分段：上一段读到过数据且当前无打开的新段 → 重连成功 = 开新分段（不拼接）
+    if (flvStream.gotData) {
+      const seg = currentSegment();
+      if (!seg || seg.endedAt) {
+        // 若当前"已关闭"的段是空段（重试 404 未读到数据）→ 复用，不产生垃圾空段
+        if (seg && seg.chunkCount === 0) {
+          seg.startedAt = Date.now();
+          seg.endedAt = 0;
+          seg.url = url || seg.url;
+        } else {
+          openSegment(url);
+        }
+      }
+    }
     state.flvUrl = url;
     state.streamActive = true;
     void dbPut(STORE_SESSION, { key: 'flvUrl', value: url });
@@ -146,7 +223,9 @@
     flvStream.seq = 0;
     flvStream.downloading = true;
     flvStream.lastUrlChange = Date.now();
+    flvStream.lastDataAt = Date.now();
     clearFlvRetry();
+    startStallCheck();
 
     try {
       const resp = await fetch(url, {
@@ -163,11 +242,20 @@
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength > 0) {
+          flvStream.gotData = true;
+          flvStream.lastDataAt = Date.now();
           state.bytes += value.byteLength;
           const seq = flvStream.seq++;
+          const seg = currentSegment();
+          const segId = state.currentSegId || 'seg-main';
+          if (seg) {
+            seg.bytes += value.byteLength;
+            seg.chunkCount += 1;
+          }
           const rec = {
-            key: state.sessionId + ':' + seq,
+            key: state.sessionId + ':' + segId + ':' + seq,
             sessionId: state.sessionId,
+            segId,
             seq,
             data: value
           };
@@ -176,21 +264,57 @@
         }
       }
     } catch (e) {
-      if (e && e.name === 'AbortError') {
-        // 主动中止（切新流/停止），不算错误
-      } else {
-        console.log('[xhs-rec] FLV 流中断：', (e && e.message) || e);
-        scheduleFlvRetry(url);
-      }
-    } finally {
+      stopStallCheck();
       flvStream.reader = null;
       flvStream.controller = null;
       flvStream.downloading = false;
-      state.streamActive = !!state.recording;
+      if (e && e.name === 'AbortError') {
+        // 主动中止（切新流/停止/record 重置），不算断流
+        state.streamActive = false;
+        return;
+      }
+      console.log('[xhs-rec] FLV 流中断：', (e && e.message) || e);
+      onStreamBroken((e && e.message) || 'error');
+      return;
     }
+    stopStallCheck();
+    flvStream.reader = null;
+    flvStream.controller = null;
+    flvStream.downloading = false;
 
-    // 流自然结束（done）且仍在录制 → 重连
-    if (state.recording) scheduleFlvRetry(url);
+    // 流自然结束（done）且仍在录制 → 按断流处理（自动重试）
+    if (state.recording) {
+      onStreamBroken('ended');
+    } else {
+      state.streamActive = false;
+    }
+  }
+
+  // 无数据心跳：每 4s 检查一次，超过 10s 无新数据 → 断流
+  function startStallCheck() {
+    stopStallCheck();
+    flvStream.stallTimer = setInterval(() => {
+      if (!flvStream.downloading) return;
+      if (Date.now() - flvStream.lastDataAt > STALL_TIMEOUT) {
+        console.log('[xhs-rec] 10s 无数据，判定断流');
+        stopStallCheck();
+        if (flvStream.controller) {
+          try { flvStream.controller.abort(); } catch (e) { /* ignore */ }
+        }
+        // abort 会走 catch(AbortError) → 不触发；这里直接按断流处理
+        flvStream.controller = null;
+        flvStream.reader = null;
+        flvStream.downloading = false;
+        onStreamBroken('stall');
+      }
+    }, STALL_CHECK_MS);
+  }
+
+  function stopStallCheck() {
+    if (flvStream.stallTimer) {
+      clearInterval(flvStream.stallTimer);
+      flvStream.stallTimer = null;
+    }
   }
 
   function clearFlvRetry() {
@@ -200,16 +324,29 @@
     }
   }
 
-  function scheduleFlvRetry(url) {
+  // 自动重试：5s 后用已知 URL 重新拉（成功读到数据 → startFlvStream 内自动开新段）
+  function scheduleFlvRetry() {
     if (!state.recording) return;
+    if (!state.autoRetry) return;
     clearFlvRetry();
     flvStream.retryTimer = setTimeout(() => {
-      void startFlvStream(url || state.flvUrl);
-    }, 3000);
+      flvStream.retryTimer = null;
+      if (!state.recording) return;
+      const url = state.flvUrl;
+      if (url) {
+        console.log('[xhs-rec] 自动重试拉流：' + url.slice(0, 80) + '...');
+        void startFlvStream(url);
+      } else {
+        // 没有已知 URL，再请求页面提供
+        forwardToContent({ type: 'req-flv-url' });
+        scheduleFlvRetry();
+      }
+    }, RETRY_BACKOFF_MS);
   }
 
   async function stopFlvStream() {
     clearFlvRetry();
+    stopStallCheck();
     flvStream.lastUrlChange = Date.now();
     if (flvStream.controller) {
       try { flvStream.controller.abort(); } catch (e) { /* ignore */ }
@@ -242,7 +379,7 @@
       case 'flv-url':
         if (message.url) {
           state.flvUrl = message.url;
-          // 录制中收到新 FLV URL → 立即（重新）拉流，满足"每次点击重新触发 + 切清晰度"
+          // 录制中收到新 FLV URL → 立即（重新）拉流，满足"每次点击重新触发 + 切清晰度 + 断流后新 URL 恢复"
           if (state.recording) {
             void startFlvStream(message.url);
           } else {
@@ -270,6 +407,11 @@
         state.streamActive = false;
         state.flvUrl = '';
         state.sessionId = 's-' + state.startedAt + '-' + Math.random().toString(36).slice(2, 8);
+        // v3.7：重置分段状态（保留上一轮可能未导出的再做处理，这里先清空当前轮）
+        state.segments = [];
+        flvStream.gotData = false;
+        flvStream.lastDataAt = 0;
+        openSegment('');
         if (sender && sender.tab && sender.tab.url) setSessionFromUrl(sender.tab.url);
         // 清理旧数据与旧流
         void stopFlvStream();
@@ -310,7 +452,9 @@
           bytes: state.bytes,
           commentCount: state.commentCount,
           flvUrl: state.flvUrl,
-          streamActive: state.streamActive
+          streamActive: state.streamActive,
+          autoRetry: state.autoRetry,
+          segmentCount: state.segments.length
         });
         break;
 
@@ -328,6 +472,7 @@
           // 通知页面 content 停止采集（content_main 停止评论解析/URL上报）
           forwardToContent({ type: 'stop' }, message.tabId);
           await stopFlvStream();
+          closeSegment();
           // 等最后一波写入落库（最多 800ms）
           await new Promise((r) => setTimeout(r, 800));
           const chunks = await dbGetAll(STORE_CHUNKS);
@@ -344,7 +489,8 @@
             startedAt: state.startedAt,
             endedAt: state.endedAt,
             roomId: state.roomId,
-            flvUrl: state.flvUrl
+            flvUrl: state.flvUrl,
+            segments: state.segments
           });
         })();
         return true; // async
@@ -414,6 +560,8 @@
     for (const c of comments) {
       if (!c || !c.text) continue;
       c.relative_ms = (c.capture_time_ms || Date.now()) - (state.startedAt || Date.now());
+      // v3.7：评论归属当前分段（导出按段写文件夹）
+      c.segId = state.currentSegId || 'seg-main';
       state.commentCount += 1;
       void dbPut(STORE_COMMENTS, c);
     }
@@ -450,6 +598,9 @@
   // 恢复持久化状态（service worker 重启后）
   (async () => {
     try {
+      // v3.7：读取 popup 保存的自动重试设置（popup 写入 chrome.storage.local）
+      const pref = await chrome.storage.local.get('autoRetry');
+      state.autoRetry = pref.autoRetry !== false; // 默认开启
       const rec = await dbGet(STORE_SESSION, 'recording');
       if (rec === true) {
         state.recording = true; // 标记曾经录制（content 会重新触发 start）
@@ -462,6 +613,13 @@
         }
         const flv = await dbGet(STORE_SESSION, 'flvUrl');
         if (flv) state.flvUrl = flv.value || '';
+        // SW 重启后若仍在录制且断流 → 重新请求 URL 并自动重试（兜底）
+        flvStream.gotData = false;
+        openSegment(state.flvUrl);
+        if (state.autoRetry) {
+          forwardToContent({ type: 'req-flv-url' });
+          scheduleFlvRetry();
+        }
       }
     } catch (e) { /* ignore */ }
   })();

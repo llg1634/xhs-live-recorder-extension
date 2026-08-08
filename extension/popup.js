@@ -78,6 +78,7 @@ function renderState(state) {
   $('bytes').textContent = fmtBytes((state && state.bytes) || 0);
   $('count').textContent = String((state && state.commentCount) || 0);
   $('flv').textContent = (state && state.flvUrl) || (recording ? '等待捕获...' : '未开始');
+  $('segCount').textContent = (state && state.segmentCount) ? String(state.segmentCount) + ' 段' : '-';
 
   const btn = $('toggleBtn');
   if (recording) {
@@ -278,6 +279,33 @@ function srtTime(ms) {
 }
 
 // ---------- 导出（popup 内执行写盘，此处有用户手势上下文） ----------
+// v3.7：按分段分组——每段独立文件夹（时间戳_房间号），不拼接
+function groupBySeg(chunks, comments, segments) {
+  const groups = [];
+  const segMap = {};
+  const list = Array.isArray(segments) && segments.length > 0 ? segments : null;
+  if (list) {
+    for (const seg of list) {
+      segMap[seg.segId] = { segId: seg.segId, startedAt: seg.startedAt, url: seg.url, chunks: [], comments: [] };
+    }
+  }
+  // 兜底组：无 segId 或未登记段的数据（旧版本数据）
+  segMap['__main__'] = { segId: '__main__', startedAt: null, url: '', chunks: [], comments: [] };
+  for (const c of chunks || []) {
+    const g = segMap[c.segId] || segMap['__main__'];
+    g.chunks.push(c);
+  }
+  for (const c of comments || []) {
+    const g = segMap[c.segId] || segMap['__main__'];
+    g.comments.push(c);
+  }
+  for (const g of Object.values(segMap)) {
+    g.chunks.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+    if (g.chunks.length > 0 || g.comments.length > 0) groups.push(g);
+  }
+  return groups;
+}
+
 async function exportToDir(dirHandle, subName, chunks, comments, roomId, onProgress) {
   const fileParts = [];
   if (chunks.length > 0) {
@@ -369,34 +397,71 @@ async function doExportFromPopup(stat) {
     const m = (currentUrl || '').match(/\/livestream\/([^/?#]+)/);
     return m ? m[1] : 'room';
   })();
-  const subDir = `${stampOf(stat.startedAt)}_${roomId}`;
 
-  setExport('正在写入输出目录（请保持弹窗打开）...', false);
-  const result = await exportToDir(dirHandle, subDir, chunks, comments, roomId, (fileName, done, total) => {
-    if (fileName) setExport(`正在写入 ${fileName} ...`, false);
-    else if (done) setExport(`进度 ${done}/${total} 个文件...`, false);
-  });
+  // v3.7：按分段分组导出，每段独立文件夹（时间戳_房间号），不拼接
+  const groups = groupBySeg(chunks, comments, stat.segments);
+  if (groups.length === 0) {
+    setExport('没有可导出的数据（可能未捕获到流/评论）', true);
+    statusEl.className = 'status err';
+    return false;
+  }
 
-  if (result.ok && result.written > 0) {
-    setExport(`导出完成：${result.written} 个文件已写入 ${dirName}\\${subDir}\\`, false);
+  setExport(`正在写入输出目录（共 ${groups.length} 段，请保持弹窗打开）...`, false);
+  const usedNames = new Set();
+  let totalWritten = 0;
+  let exportedDirs = [];
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    let subDir = `${stampOf(g.startedAt || stat.startedAt)}_${roomId}`;
+    if (usedNames.has(subDir)) subDir = `${subDir}-${i + 1}`;
+    usedNames.add(subDir);
+    const label = groups.length > 1 ? `第 ${i + 1}/${groups.length} 段` : '';
+    setExport(`${label ? label + ' ' : ''}正在写入 ${subDir} ...`, false);
+    const result = await exportToDir(dirHandle, subDir, g.chunks, g.comments, roomId, (fileName, done, total) => {
+      if (fileName) setExport(`${label ? label + ' ' : ''}正在写入 ${fileName} ...`, false);
+      else if (done) setExport(`${label ? label + ' ' : ''}进度 ${done}/${total} 个文件...`, false);
+    });
+    if (!result.ok) {
+      if (result.error === 'permission-denied') {
+        setExport('输出目录授权失败：请重新点「选择文件夹」授权后再试', true);
+      } else {
+        setExport(`导出失败（${subDir}）：${result.error || '未知错误'}`, true);
+      }
+      statusEl.className = 'status err';
+      return false;
+    }
+    totalWritten += result.written || 0;
+    exportedDirs.push(subDir);
+  }
+
+  if (totalWritten > 0) {
+    setExport(`导出完成：${groups.length} 段、${totalWritten} 个文件已写入 ${dirName}\\`, false);
     statusEl.textContent = '导出完成';
     statusEl.className = 'status rec';
     await sendBg({ type: 'clear-data' });
     return true;
   }
-  if (result.ok && result.reason === 'no-data') {
-    setExport('没有可导出的数据（可能未捕获到流/评论）', true);
-    statusEl.className = 'status err';
-    return false;
-  }
-  setExport(result.error === 'permission-denied'
-    ? '输出目录授权失败：请重新点「选择文件夹」授权后再试'
-    : ('导出失败：' + (result.error || '未知错误')), true);
+  setExport('没有可导出的数据（可能未捕获到流/评论）', true);
   statusEl.className = 'status err';
   return false;
 }
 
 // ---------- 事件 ----------
+// v3.7：自动重试选项（默认开启，持久化到 chrome.storage.local）
+(async () => {
+  const cb = $('autoRetry');
+  if (!cb) return;
+  try {
+    const pref = await chrome.storage.local.get('autoRetry');
+    cb.checked = pref.autoRetry !== false;
+  } catch (e) {
+    cb.checked = true;
+  }
+  cb.addEventListener('change', () => {
+    chrome.storage.local.set({ autoRetry: cb.checked }).catch(() => {});
+  });
+})();
+
 $('toggleBtn').addEventListener('click', async () => {
   const btn = $('toggleBtn');
   btn.disabled = true;

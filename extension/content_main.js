@@ -45,6 +45,13 @@
       stopRecording();
     } else if (data.type === 'request-state') {
       post('state', { recording: state.recording, activeFlvUrl: state.activeFlvUrl });
+    } else if (data.type === 'req-flv-url') {
+      // v3.7：断流自动重试需要最新 FLV URL（播放器重连会产生新签名请求）
+      scanPerformanceForFlv();
+      const known = Array.from(state.flvUrls);
+      if (known.length > 0) {
+        post('flv-url', { url: known[known.length - 1] });
+      }
     }
   });
 

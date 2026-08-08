@@ -94,6 +94,10 @@
     } else if (message.type === 'stop') {
       window.postMessage({ source: UI_NS, type: 'stop' }, '*');
       sendResponse({ ok: true });
+    } else if (message.type === 'req-flv-url') {
+      // v3.7：断流自动重试 → 让 MAIN 重新扫描并上报最新 FLV URL
+      window.postMessage({ source: UI_NS, type: 'req-flv-url' }, '*');
+      sendResponse({ ok: true });
     } else if (message.type === 'ping') {
       sendResponse({ ok: true });
     }
