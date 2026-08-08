@@ -52,6 +52,14 @@ English README: [README.en.md](README.en.md)
 
 用 PotPlayer 打开 `video.flv`，把 `comments.ass` 拖进播放器窗口即可（两者同目录同名放置可自动加载）。
 
+## About
+
+一句话简介（复制到 GitHub 仓库 About 栏）：
+
+```text
+小红书直播录制工具：Chrome 扩展一键录制小红书直播 FLV 视频流与真实弹幕评论，自动切最高画质，导出 video.flv + comments.ass/srt/jsonl。Xiaohongshu live recorder Chrome extension.
+```
+
 ## 目录结构
 
 ```text
