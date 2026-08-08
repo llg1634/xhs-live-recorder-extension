@@ -101,13 +101,20 @@
     sessionId: '',
     autoRetry: true,            // v3.7：断流自动重试（popup 写入 chrome.storage.local，启动时读取）
     segments: [],               // v3.7：分段列表 [{segId,startedAt,endedAt,url,bytes,chunkCount}]
-    currentSegId: ''            // v3.7：当前分段
+    currentSegId: '',           // v3.7：当前分段
+    tabId: null,                // v3.8：录制标签页（刷新用）
+    lastReloadAt: 0,            // v3.8：上次强制刷新时间（30s 限频）
+    lastDataMs: 0               // v3.8：最后读到 FLV 数据的时间（看门狗用）
   };
 
   // 断流判定阈值：10 秒无新数据视为断流（网络抖动 2~3 秒不误判）
   const STALL_TIMEOUT = 10000;
   const STALL_CHECK_MS = 4000;
   const RETRY_BACKOFF_MS = 5000;
+  // v3.8：无流看门狗——距最后数据 30 秒仍无流 → 强制刷新页面重新抓流（限频 30s 防风控）
+  const WATCH_CHECK_MS = 10000;
+  const NO_DATA_RELOAD_MS = 30000;
+  const RELOAD_MIN_INTERVAL = 30000;
 
   // FLV 拉流状态（background 直接 fetch，绕开消息序列化）
   const flvStream = {
@@ -162,6 +169,12 @@
   function closeSegment() {
     const seg = currentSegment();
     if (seg && !seg.endedAt) seg.endedAt = Date.now();
+    persistSegments(); // v3.8：段描述持久化（数据不丢：段信息随 DB 保存）
+  }
+
+  // v3.8：分段描述持久化到 session 表（SW 崩溃/重启后可恢复段列表）
+  function persistSegments() {
+    void dbPut(STORE_SESSION, { key: 'segments', value: state.segments });
   }
 
   // 断流处理：关闭当前段 → 若 autoRetry 且仍在录制 → 请求新 URL + 兜底重试
@@ -179,6 +192,8 @@
       state.autoRetry = pref.autoRetry !== false; // 默认开启
       if (!state.autoRetry) {
         console.log('[xhs-rec] 自动重试已关闭，停止等待');
+        // v3.8：放弃重试 → 已录数据自动落盘（未授权则保留，popup 可兜底导出）
+        tryAutoExportOnStop();
         return;
       }
       // 通知页面重新上报最新 FLV URL（播放器重连会产生新签名请求，hook 会捕获）
@@ -244,6 +259,7 @@
         if (value && value.byteLength > 0) {
           flvStream.gotData = true;
           flvStream.lastDataAt = Date.now();
+          state.lastDataMs = Date.now();
           state.bytes += value.byteLength;
           const seq = flvStream.seq++;
           const seg = currentSegment();
@@ -257,6 +273,7 @@
             sessionId: state.sessionId,
             segId,
             seq,
+            ts: Date.now(),   // v3.8：每块时间戳（导出时用于恢复段开始时间）
             data: value
           };
           // 写入 IndexedDB（二进制原生支持，不经过消息）
@@ -356,6 +373,48 @@
     flvStream.downloading = false;
   }
 
+  // ================= v3.8 无流看门狗：30s 无数据 → 强制刷新页面重新抓流 =================
+  // 播放器断流后不自动重连 + 旧 URL 签名失效 → 仅靠重试旧 URL 永远恢复不了。
+  // 强制刷新页面后 document_start hook 必然捕获新 FLV 请求；限频 30s 防风控。
+  let streamWatchTimer = null;
+
+  function startStreamWatch() {
+    stopStreamWatch();
+    streamWatchTimer = setInterval(() => {
+      if (!state.recording) return;
+      if (!state.autoRetry) return; // 关闭自动重试：不刷新
+      // 数据正在流动 → 无需处理
+      if (flvStream.downloading && Date.now() - flvStream.lastDataAt < STALL_TIMEOUT) return;
+      const lastData = state.lastDataMs || state.startedAt || Date.now();
+      if (Date.now() - lastData >= NO_DATA_RELOAD_MS) {
+        forceReloadTab();
+      }
+    }, WATCH_CHECK_MS);
+  }
+
+  function stopStreamWatch() {
+    if (streamWatchTimer) {
+      clearInterval(streamWatchTimer);
+      streamWatchTimer = null;
+    }
+  }
+
+  function forceReloadTab() {
+    const tabId = state.tabId;
+    if (tabId == null) return;
+    // 限频：距上次刷新不足 30s 则跳过
+    const now = Date.now();
+    if (now - state.lastReloadAt < RELOAD_MIN_INTERVAL) return;
+    state.lastReloadAt = now;
+    console.log('[xhs-rec] 30s 无流数据，强制刷新页面重新抓流 (tab ' + tabId + ')');
+    closeSegment();
+    try {
+      chrome.tabs.reload(tabId, { bypassCache: true });
+    } catch (e) {
+      console.log('[xhs-rec] 刷新失败：', (e && e.message) || e);
+    }
+  }
+
   // 写入 chunk（异步队列，避免消息过载）
   function idbPutChunk(rec) {
     return dbPut(STORE_CHUNKS, rec).catch(() => {});
@@ -400,6 +459,19 @@
         break;
 
       case 'record-started':
+        // v3.8：区分「新会话」与「页面刷新/SW 恢复」——恢复时绝不能清库/重置分段（否则已录数据丢失）
+        if (state.recording) {
+          // 恢复场景：保留数据与分段，仅更新 tab/URL，重新请求流
+          if (sender && sender.tab) {
+            state.tabId = sender.tab.id;
+            if (sender.tab.url) setSessionFromUrl(sender.tab.url);
+          }
+          if (state.segments.length === 0) openSegment('');
+          forwardToContent({ type: 'req-flv-url' });
+          scheduleFlvRetry();
+          sendResponse({ ok: true, resumed: true });
+          break;
+        }
         state.recording = true;
         state.startedAt = message.startedAt || Date.now();
         state.bytes = 0;
@@ -407,27 +479,37 @@
         state.streamActive = false;
         state.flvUrl = '';
         state.sessionId = 's-' + state.startedAt + '-' + Math.random().toString(36).slice(2, 8);
-        // v3.7：重置分段状态（保留上一轮可能未导出的再做处理，这里先清空当前轮）
+        state.lastDataMs = 0;
+        state.lastReloadAt = 0;
+        // v3.8：新会话绝不清理旧数据（数据永不丢失）——旧会话数据保留到导出成功才按 session 删除
+        if (state.segments.length > 0) persistSegments();
         state.segments = [];
         flvStream.gotData = false;
         flvStream.lastDataAt = 0;
         openSegment('');
-        if (sender && sender.tab && sender.tab.url) setSessionFromUrl(sender.tab.url);
-        // 清理旧数据与旧流
+        if (sender && sender.tab) {
+          state.tabId = sender.tab.id;
+          if (sender.tab.url) setSessionFromUrl(sender.tab.url);
+        }
+        // 停止旧流（不清理数据）
         void stopFlvStream();
-        void dbClear(STORE_CHUNKS);
-        void dbClear(STORE_COMMENTS);
         void dbPut(STORE_SESSION, { key: 'session', value: { sessionId: state.sessionId, startedAt: state.startedAt, roomId: state.roomId, url: state.url } });
+        void dbPut(STORE_SESSION, { key: 'tabId', value: state.tabId });
         void dbPut(STORE_SESSION, { key: 'recording', value: true });
+        startStreamWatch();
         sendResponse({ ok: true });
         break;
 
       case 'record-stopped':
         state.recording = false;
         state.endedAt = message.endedAt || Date.now();
+        stopStreamWatch();
         void stopFlvStream();
+        closeSegment();
         void dbPut(STORE_SESSION, { key: 'recording', value: false });
         void dbPut(STORE_SESSION, { key: 'endedAt', value: state.endedAt });
+        // v3.8：停止后自动落盘（数据不丢；目录未授权则保留等待 popup 导出）
+        tryAutoExportOnStop();
         sendResponse({ ok: true });
         break;
 
@@ -469,6 +551,7 @@
         void (async () => {
           state.recording = false;
           state.endedAt = Date.now();
+          stopStreamWatch();
           // 通知页面 content 停止采集（content_main 停止评论解析/URL上报）
           forwardToContent({ type: 'stop' }, message.tabId);
           await stopFlvStream();
@@ -495,11 +578,59 @@
         })();
         return true; // async
 
-      case 'clear-data':
-        // popup 导出成功后清理落库数据
+      case 'delete-session':
+        // v3.8：导出成功后按 sessionId 删除已导出数据（绝不误删未导出数据）
         void (async () => {
-          await dbClear(STORE_CHUNKS);
+          const ids = Array.isArray(message.sessionIds) ? message.sessionIds : [];
+          const d = await openDb();
+          const tx = d.transaction(STORE_CHUNKS, 'readwrite');
+          const store = tx.objectStore(STORE_CHUNKS);
+          const idx = store.index('sessionId');
+          let deleted = 0;
+          for (const sid of ids) {
+            await new Promise((resolve, reject) => {
+              const req = idx.openCursor(IDBKeyRange.only(sid));
+              req.onsuccess = () => {
+                const cur = req.result;
+                if (cur) {
+                  cur.delete();
+                  deleted += 1;
+                  cur.continue();
+                } else {
+                  resolve();
+                }
+              };
+              req.onerror = () => reject(req.error);
+            });
+          }
+          await new Promise((resolve) => { tx.oncomplete = resolve; });
+          // 评论为小数据，导出成功后整体清理（避免跨 session 引用残留）
+          if (ids.length > 0) {
+            await dbClear(STORE_COMMENTS);
+          }
+          sendResponse({ ok: true, deleted });
+        })();
+        return true; // async
+
+      case 'clear-data':
+        // v3.8 兼容：旧 popup 全清入口改为按当前 session 清理（数据保护优先）
+        void (async () => {
           await dbClear(STORE_COMMENTS);
+          if (state.sessionId) {
+            const d = await openDb();
+            const tx = d.transaction(STORE_CHUNKS, 'readwrite');
+            const store = tx.objectStore(STORE_CHUNKS);
+            const idx = store.index('sessionId');
+            await new Promise((resolve, reject) => {
+              const req = idx.openCursor(IDBKeyRange.only(state.sessionId));
+              req.onsuccess = () => {
+                const cur = req.result;
+                if (cur) { cur.delete(); cur.continue(); } else { resolve(); }
+              };
+              req.onerror = () => reject(req.error);
+            });
+            await new Promise((resolve) => { tx.oncomplete = resolve; });
+          }
           sendResponse({ ok: true });
         })();
         return true; // async
@@ -562,6 +693,7 @@
       c.relative_ms = (c.capture_time_ms || Date.now()) - (state.startedAt || Date.now());
       // v3.7：评论归属当前分段（导出按段写文件夹）
       c.segId = state.currentSegId || 'seg-main';
+      c.sessionId = state.sessionId; // v3.8：评论归属会话（自动导出分组用）
       state.commentCount += 1;
       void dbPut(STORE_COMMENTS, c);
     }
@@ -573,6 +705,145 @@
 
   // ---------- 导出（v3.4: 写盘已移至 popup 执行，因此处无用户手势上下文） ----------
   // buildAss / buildSrt / assTime / srtTime / exportToDir / doExport 已移至 popup.js
+
+  // ================= v3.8 SW 尽力自动导出（数据自动落盘保护） =================
+  // 录制数据永不丢失的兜底：任何中断后，若目录句柄仍被授权（popup 之前选过目录），
+  // 直接在本上下文把已录数据写成文件；未授权则保留数据等待 popup 导出。
+  function bgStampOf(ms) {
+    const d = new Date(ms || Date.now());
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  }
+
+  function bgAssTime(ms) {
+    const total = Math.floor(ms);
+    const p = (n, w) => String(n).padStart(w, '0');
+    return `${p(Math.floor(total / 3600000), 1)}:${p(Math.floor((total % 3600000) / 60000), 2)}:${p(Math.floor((total % 60000) / 1000), 2)}.${p(Math.floor((total % 1000) / 10), 2)}`;
+  }
+
+  function bgSrtTime(ms) {
+    const total = Math.floor(ms);
+    const p = (n, w) => String(n).padStart(w, '0');
+    return `${p(Math.floor(total / 3600000), 2)}:${p(Math.floor((total % 3600000) / 60000), 2)}:${p(Math.floor((total % 60000) / 1000), 2)},${p(total % 1000, 3)}`;
+  }
+
+  function bgBuildAss(comments) {
+    const esc = (t) => String(t).replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}').replace(/\n/g, '\\N');
+    const lines = [
+      '[Script Info]', 'ScriptType: v4.00+', 'Collisions: Normal',
+      'PlayResX: 1080', 'PlayResY: 1920', 'WrapStyle: 2', 'ScaledBorderAndShadow: yes', '',
+      '[V4+ Styles]',
+      'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+      'Style: Danmaku,Microsoft YaHei,42,&H00FFFFFF,&H00FFFFFF,&H00324146,&H66000000,0,0,0,0,100,100,0,0,1,2.4,0,7,0,0,0,1', '',
+      '[Events]', 'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
+    ];
+    for (const c of comments) {
+      const startMs = Math.max(0, c.relative_ms || 0);
+      lines.push(`Dialogue: 0,${bgAssTime(startMs)},${bgAssTime(startMs + 8000)},Danmaku,,0,0,0,,{\\move(1080,140,-600,140)}${esc(c.text)}`);
+    }
+    return lines.join('\n');
+  }
+
+  function bgBuildSrt(comments) {
+    const lines = [];
+    let i = 1;
+    for (const c of comments) {
+      const startMs = Math.max(0, c.relative_ms || 0);
+      const who = c.nickname ? `${c.nickname}: ` : '';
+      lines.push(String(i), `${bgSrtTime(startMs)} --> ${bgSrtTime(startMs + 3000)}`, `${who}${c.text}`, '');
+      i += 1;
+    }
+    return lines.join('\n');
+  }
+
+  // 按 sessionId+segId 分组（与 popup 导出一致）
+  function bgGroupRecs(chunks, comments) {
+    const groups = {};
+    for (const c of chunks || []) {
+      const sid = c.sessionId || 'unknown';
+      const segId = c.segId || 'seg-main';
+      const k = sid + '|' + segId;
+      if (!groups[k]) groups[k] = { sessionId: sid, segId, chunks: [], comments: [], startedAt: c.ts || 0 };
+      groups[k].chunks.push(c);
+      if (!groups[k].startedAt || (c.ts && c.ts < groups[k].startedAt)) groups[k].startedAt = c.ts || groups[k].startedAt;
+    }
+    for (const c of comments || []) {
+      const sid = c.sessionId || 'unknown';
+      const segId = c.segId || 'seg-main';
+      const k = sid + '|' + segId;
+      if (!groups[k]) groups[k] = { sessionId: sid, segId, chunks: [], comments: [], startedAt: c.capture_time_ms || 0 };
+      groups[k].comments.push(c);
+      if (!groups[k].startedAt || (c.capture_time_ms && c.capture_time_ms < groups[k].startedAt)) {
+        groups[k].startedAt = c.capture_time_ms || groups[k].startedAt;
+      }
+    }
+    const out = [];
+    for (const g of Object.values(groups)) {
+      g.chunks.sort((a, b) => (a.seq || 0) - (b.seq || 0));
+      if (g.chunks.length > 0 || g.comments.length > 0) out.push(g);
+    }
+    return out;
+  }
+
+  // 尝试自动导出：目录已授权 → 写文件；未授权 → 返回 false（数据保留，popup 兜底导出）
+  async function attemptAutoExport() {
+    try {
+      const dirRow = await dbGet(STORE_DIR, 'outputDir');
+      const dirHandle = dirRow && dirRow.handle ? dirRow.handle : null;
+      if (!dirHandle) return { ok: false, reason: 'no-dir' };
+      let perm = 'prompt';
+      try { perm = await dirHandle.queryPermission({ mode: 'readwrite' }); } catch (e) { perm = 'prompt'; }
+      if (perm !== 'granted') return { ok: false, reason: 'permission-denied' };
+
+      const chunks = await dbGetAll(STORE_CHUNKS);
+      const comments = await dbGetAll(STORE_COMMENTS);
+      if (chunks.length === 0 && comments.length === 0) return { ok: true, written: 0, reason: 'no-data' };
+
+      const groups = bgGroupRecs(chunks, comments);
+      const room = state.roomId || 'room';
+      let written = 0;
+      const usedNames = new Set();
+      for (const g of groups) {
+        let subDir = `${bgStampOf(g.startedAt || Date.now())}_${room}`;
+        if (usedNames.has(subDir)) subDir += '-' + written;
+        usedNames.add(subDir);
+        const dir = await dirHandle.getDirectoryHandle(subDir, { create: true });
+        const parts = [];
+        if (g.chunks.length > 0) {
+          parts.push(['video.flv', new Blob(g.chunks.map((c) => c.data), { type: 'video/x-flv' })]);
+        }
+        if (g.comments.length > 0) {
+          const jsonl = g.comments.map((c) => JSON.stringify({
+            relative_ms: c.relative_ms, capture_time_ms: c.capture_time_ms, server_time: c.server_time,
+            room_id: room, msg_id: c.msg_id, comment_id: c.comment_id,
+            nickname: c.nickname, user_id: c.user_id, text: c.text
+          })).join('\n');
+          parts.push(['comments.jsonl', new Blob([jsonl], { type: 'application/x-ndjson' })]);
+          parts.push(['comments.ass', new Blob([bgBuildAss(g.comments)], { type: 'text/plain' })]);
+          parts.push(['comments.srt', new Blob([bgBuildSrt(g.comments)], { type: 'text/plain' })]);
+        }
+        for (const [name, blob] of parts) {
+          const fh = await dir.getFileHandle(name, { create: true });
+          const w = await fh.createWritable();
+          await w.write(blob);
+          await w.close();
+          written += 1;
+        }
+      }
+      console.log('[xhs-rec] 自动导出完成：' + written + ' 个文件');
+      return { ok: true, written };
+    } catch (e) {
+      console.log('[xhs-rec] 自动导出失败（数据已保留）：', (e && e.message) || e);
+      return { ok: false, error: (e && e.message) || String(e) };
+    }
+  }
+
+  // 停止后调用：尝试自动导出全部数据（成功则不删，popup 后续 delete-session 统一清理）
+  function tryAutoExportOnStop() {
+    setTimeout(() => {
+      void attemptAutoExport();
+    }, 1500); // 等最后落库
+  }
 
   // popup 存输出目录句柄（popup 调用）
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -601,6 +872,15 @@
       // v3.7：读取 popup 保存的自动重试设置（popup 写入 chrome.storage.local）
       const pref = await chrome.storage.local.get('autoRetry');
       state.autoRetry = pref.autoRetry !== false; // 默认开启
+      // v3.8：恢复分段描述（数据永不丢）
+      try {
+        const segs = await dbGet(STORE_SESSION, 'segments');
+        if (segs && Array.isArray(segs.value)) {
+          state.segments = segs.value;
+          const last = state.segments[state.segments.length - 1];
+          if (last && !last.endedAt) { last.endedAt = Date.now(); persistSegments(); }
+        }
+      } catch (e) { /* ignore */ }
       const rec = await dbGet(STORE_SESSION, 'recording');
       if (rec === true) {
         state.recording = true; // 标记曾经录制（content 会重新触发 start）
@@ -611,11 +891,16 @@
           state.roomId = sess.value.roomId || '';
           state.url = sess.value.url || '';
         }
+        try {
+          const t = await dbGet(STORE_SESSION, 'tabId');
+          if (t) state.tabId = t.value;
+        } catch (e) { /* ignore */ }
         const flv = await dbGet(STORE_SESSION, 'flvUrl');
         if (flv) state.flvUrl = flv.value || '';
         // SW 重启后若仍在录制且断流 → 重新请求 URL 并自动重试（兜底）
         flvStream.gotData = false;
-        openSegment(state.flvUrl);
+        if (state.segments.length === 0) openSegment(state.flvUrl);
+        startStreamWatch();
         if (state.autoRetry) {
           forwardToContent({ type: 'req-flv-url' });
           scheduleFlvRetry();

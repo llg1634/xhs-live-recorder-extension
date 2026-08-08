@@ -135,6 +135,7 @@ async function refresh() {
   } else {
     renderState(null);
   }
+  refreshExportBtn();
 }
 
 // ---------- 扩展 IndexedDB（popup 与 background 同 origin，直接共享） ----------
@@ -279,31 +280,34 @@ function srtTime(ms) {
 }
 
 // ---------- 导出（popup 内执行写盘，此处有用户手势上下文） ----------
-// v3.7：按分段分组——每段独立文件夹（时间戳_房间号），不拼接
-function groupBySeg(chunks, comments, segments) {
-  const groups = [];
-  const segMap = {};
-  const list = Array.isArray(segments) && segments.length > 0 ? segments : null;
-  if (list) {
-    for (const seg of list) {
-      segMap[seg.segId] = { segId: seg.segId, startedAt: seg.startedAt, url: seg.url, chunks: [], comments: [] };
-    }
-  }
-  // 兜底组：无 segId 或未登记段的数据（旧版本数据）
-  segMap['__main__'] = { segId: '__main__', startedAt: null, url: '', chunks: [], comments: [] };
+// v3.8：数据永不丢失——导出按 sessionId+segId 双层分组（多次录制/分段各自独立文件夹）
+// chunks 带 sessionId/segId/ts；评论带 sessionId/segId/capture_time_ms
+function groupByRecs(chunks, comments) {
+  const groups = {};
   for (const c of chunks || []) {
-    const g = segMap[c.segId] || segMap['__main__'];
-    g.chunks.push(c);
+    const sid = c.sessionId || 'unknown';
+    const segId = c.segId || 'seg-main';
+    const k = sid + '|' + segId;
+    if (!groups[k]) groups[k] = { sessionId: sid, segId, chunks: [], comments: [], startedAt: c.ts || 0 };
+    groups[k].chunks.push(c);
+    if (!groups[k].startedAt || (c.ts && c.ts < groups[k].startedAt)) groups[k].startedAt = c.ts || groups[k].startedAt;
   }
   for (const c of comments || []) {
-    const g = segMap[c.segId] || segMap['__main__'];
-    g.comments.push(c);
+    const sid = c.sessionId || 'unknown';
+    const segId = c.segId || 'seg-main';
+    const k = sid + '|' + segId;
+    if (!groups[k]) groups[k] = { sessionId: sid, segId, chunks: [], comments: [], startedAt: c.capture_time_ms || 0 };
+    groups[k].comments.push(c);
+    if (!groups[k].startedAt || (c.capture_time_ms && c.capture_time_ms < groups[k].startedAt)) {
+      groups[k].startedAt = c.capture_time_ms || groups[k].startedAt;
+    }
   }
-  for (const g of Object.values(segMap)) {
+  const out = [];
+  for (const g of Object.values(groups)) {
     g.chunks.sort((a, b) => (a.seq || 0) - (b.seq || 0));
-    if (g.chunks.length > 0 || g.comments.length > 0) groups.push(g);
+    if (g.chunks.length > 0 || g.comments.length > 0) out.push(g);
   }
-  return groups;
+  return out;
 }
 
 async function exportToDir(dirHandle, subName, chunks, comments, roomId, onProgress) {
@@ -368,13 +372,7 @@ async function doExportFromPopup(stat) {
     exportEl.style.color = isErr ? '#c0392b' : '#e02a3f';
   };
 
-  // v3.5：防御性兜底——统计对象缺失时给出明确提示而非 TypeError
-  if (!stat || typeof stat !== 'object') {
-    setExport('统计数据缺失，请先开始录制再停止导出', true);
-    statusEl.className = 'status err';
-    return false;
-  }
-
+  // v3.8：直接读全库（所有历史 session），不再依赖 stat.segments；stat 可为 null（历史数据导出）
   setExport('正在读取录制数据...', false);
   const [chunks, comments] = await Promise.all([dbGetAll(DIR_CHUNKS), dbGetAll(DIR_COMMENTS)]);
   if (chunks.length === 0 && comments.length === 0) {
@@ -393,13 +391,13 @@ async function doExportFromPopup(stat) {
     return false;
   }
 
-  const roomId = stat.roomId || (() => {
+  const roomId = (stat && stat.roomId) || (() => {
     const m = (currentUrl || '').match(/\/livestream\/([^/?#]+)/);
     return m ? m[1] : 'room';
   })();
 
-  // v3.7：按分段分组导出，每段独立文件夹（时间戳_房间号），不拼接
-  const groups = groupBySeg(chunks, comments, stat.segments);
+  // v3.8：按 sessionId+segId 分组导出，每组独立文件夹（时间戳_房间号），不拼接
+  const groups = groupByRecs(chunks, comments);
   if (groups.length === 0) {
     setExport('没有可导出的数据（可能未捕获到流/评论）', true);
     statusEl.className = 'status err';
@@ -409,13 +407,13 @@ async function doExportFromPopup(stat) {
   setExport(`正在写入输出目录（共 ${groups.length} 段，请保持弹窗打开）...`, false);
   const usedNames = new Set();
   let totalWritten = 0;
-  let exportedDirs = [];
+  const exportedIds = new Set();
   for (let i = 0; i < groups.length; i++) {
     const g = groups[i];
-    let subDir = `${stampOf(g.startedAt || stat.startedAt)}_${roomId}`;
+    let subDir = `${stampOf(g.startedAt || Date.now())}_${roomId}`;
     if (usedNames.has(subDir)) subDir = `${subDir}-${i + 1}`;
     usedNames.add(subDir);
-    const label = groups.length > 1 ? `第 ${i + 1}/${groups.length} 段` : '';
+    const label = groups.length > 1 ? `第 ${i + 1}/${groups.length} 组` : '';
     setExport(`${label ? label + ' ' : ''}正在写入 ${subDir} ...`, false);
     const result = await exportToDir(dirHandle, subDir, g.chunks, g.comments, roomId, (fileName, done, total) => {
       if (fileName) setExport(`${label ? label + ' ' : ''}正在写入 ${fileName} ...`, false);
@@ -431,19 +429,37 @@ async function doExportFromPopup(stat) {
       return false;
     }
     totalWritten += result.written || 0;
-    exportedDirs.push(subDir);
+    if (g.sessionId && g.sessionId !== 'unknown') exportedIds.add(g.sessionId);
   }
 
   if (totalWritten > 0) {
-    setExport(`导出完成：${groups.length} 段、${totalWritten} 个文件已写入 ${dirName}\\`, false);
+    setExport(`导出完成：${groups.length} 组、${totalWritten} 个文件已写入 ${dirName}\\`, false);
     statusEl.textContent = '导出完成';
     statusEl.className = 'status rec';
-    await sendBg({ type: 'clear-data' });
+    // v3.8：仅删除已成功导出的 session 数据（不误删未导出的历史数据）
+    if (exportedIds.size > 0) {
+      await sendBg({ type: 'delete-session', sessionIds: Array.from(exportedIds) });
+    }
+    refreshExportBtn();
     return true;
   }
   setExport('没有可导出的数据（可能未捕获到流/评论）', true);
   statusEl.className = 'status err';
   return false;
+}
+
+// v3.8：检测库中是否有未导出历史数据 → 控制「导出数据」按钮显示
+async function refreshExportBtn() {
+  try {
+    const [chunks, comments] = await Promise.all([dbGetAll(DIR_CHUNKS), dbGetAll(DIR_COMMENTS)]);
+    const hasData = chunks.length > 0 || comments.length > 0;
+    const recording = !!(lastState && lastState.recording);
+    const btn = $('exportDataBtn');
+    if (btn) btn.style.display = (hasData && !recording) ? '' : 'none';
+    return hasData;
+  } catch (e) {
+    return false;
+  }
 }
 
 // ---------- 事件 ----------
@@ -475,7 +491,8 @@ $('toggleBtn').addEventListener('click', async () => {
     if (stopResp && stopResp.ok) {
       stat = { ...stat, ...stopResp };
     }
-    await doExportFromPopup(stat);
+    const ok = await doExportFromPopup(stat);
+    if (!ok) refreshExportBtn(); // 导出失败/无数据 → 仍有数据则保留按钮
   } else {
     // 开始录制：清空导出状态显示
     const exportEl = $('exportStatus');
@@ -487,6 +504,16 @@ $('toggleBtn').addEventListener('click', async () => {
   }
   setTimeout(refresh, 700);
 });
+
+// v3.8：历史数据导出按钮（未录制但库中有数据时显示）
+const exportDataBtn = $('exportDataBtn');
+if (exportDataBtn) {
+  exportDataBtn.addEventListener('click', async () => {
+    exportDataBtn.disabled = true;
+    await doExportFromPopup(null);
+    exportDataBtn.disabled = false;
+  });
+}
 
 $('pickDirBtn').addEventListener('click', async () => {
   try {
@@ -509,6 +536,7 @@ $('pickDirBtn').addEventListener('click', async () => {
 setInterval(refresh, 1000);
 refresh();
 refreshOutDir();
+refreshExportBtn();
 
 // 输出目录显示（直接读扩展 IndexedDB）
 async function refreshOutDir() {
