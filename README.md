@@ -25,7 +25,11 @@ English README: [README.en.md](README.en.md)
 
 ## 安装（加载哪个文件夹，看这里）
 
-本仓库的扩展源码在 **`extension/` 文件夹**里，加载时选择它，不要选仓库根目录。
+方式一（推荐）：点击页面右侧 **Releases**，下载最新版本的 **Source code (zip)** 源码压缩包，解压。
+
+方式二：`git clone https://github.com/llg1634/xhs-live-recorder-extension.git` 或用 GitHub 页面右上角 Code → Download ZIP。
+
+本仓库本身就是可安装的扩展包：**扩展源码在 `extension/` 文件夹里**，加载时选择它，不要选仓库根目录。
 
 1. 打开 Chrome，地址栏输入 `chrome://extensions/` 回车
 2. 右上角打开**「开发者模式」**开关
@@ -48,35 +52,6 @@ English README: [README.en.md](README.en.md)
 
 用 PotPlayer 打开 `video.flv`，把 `comments.ass` 拖进播放器窗口即可（两者同目录同名放置可自动加载）。
 
-## About
-
-一句话简介（复制到 GitHub 仓库 About 栏）：
-
-```text
-小红书直播录制工具：Chrome 扩展一键录制小红书直播 FLV 视频流与真实弹幕评论，自动切最高画质，导出 video.flv + comments.ass/srt/jsonl。Xiaohongshu live recorder Chrome extension.
-```
-
-推荐 Topics：
-
-```text
-xiaohongshu
-xiaohongshu-live
-live-recorder
-live-stream-downloader
-chinese-live-streaming
-chrome-extension
-flv
-danmaku
-danmaku-downloader
-browser-extension
-livestream-recorder
-```
-
-## 为什么不推荐录屏
-
-- 录屏受系统编码与窗口遮挡影响，画质/帧率损失大，一录就是一整个屏幕
-- 本工具直接录制 CDN 上的真实 FLV 流 + 真实弹幕数据，画质与直播间一致、文件是标准格式（FLV/ASS/SRT），后期处理方便
-
 ## 目录结构
 
 ```text
@@ -88,7 +63,6 @@ xhs-live-recorder-extension/
 │   ├── background.js         ← 后台：FLV 直连拉流 + 数据仓库 + 状态
 │   ├── popup.html / popup.js ← 控制面板（开始/停止/选目录/导出）
 │   └── icons/
-├── specs/                    ← 迭代设计文档（v3.2 / v3.5 / v3.6）
 └── README.md
 ```
 
@@ -102,5 +76,5 @@ xhs-live-recorder-extension/
 
 ## 开发与版本
 
-- 迭代记录见 `specs/`（每版独立 spec：根因 → 方案 → 实施 → 验收）。
-- 核心机制：`document_start` 全框架注入 hook FLV URL 与弹窗 WebSocket → background 直连 fetch 写 IndexedDB（二进制不走消息通道）→ popup 停止时读库 + File System Access 写盘（规避 Service Worker 无用户手势权限问题）。
+- 当前版本：`3.0.0`（Release 见页面右侧 Releases）
+- 核心机制：`document_start` 全框架注入 hook FLV URL 与弹窗 WebSocket → background 直连 fetch 写 IndexedDB（二进制不走消息通道）→ popup 停止时读库 + File System Access 写盘（规避 Service Worker 无用户手势权限问题）
