@@ -1,0 +1,209 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8">
+    <title>小红书直播录制器</title>
+    <style>
+      :root {
+        --red: #e02a3f;
+        --red-deep: #c11f33;
+        --red-soft: #ffeef0;
+        --bg: #fffaf8;
+        --ink: #2b1d1d;
+        --muted: #9a6a70;
+        --line: #f0d5d9;
+      }
+      * { box-sizing: border-box; }
+      body {
+        width: 360px;
+        margin: 0;
+        padding: 16px;
+        color: var(--ink);
+        background: var(--bg);
+        font: 13px/1.45 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+      }
+      h1 {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin: 0 0 12px;
+        font-size: 16px;
+        font-weight: 800;
+        color: var(--red);
+      }
+      h1 .dot {
+        width: 10px; height: 10px; border-radius: 50%;
+        background: linear-gradient(135deg, #ff2442, #d7193f);
+        box-shadow: 0 2px 8px rgba(255, 36, 66, 0.5);
+      }
+      .card {
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        background: #ffffff;
+        padding: 12px 14px;
+        margin-bottom: 10px;
+      }
+      .row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 5px 0;
+        font-size: 12.5px;
+      }
+      .row .k { color: var(--muted); flex-shrink: 0; }
+      .row .v { text-align: right; word-break: break-all; overflow-wrap: anywhere; }
+      .row .v.strong { font-weight: 750; color: var(--red-deep); }
+      .url {
+        margin-top: 4px;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--red-soft);
+        color: #8c2b38;
+        font-size: 11.5px;
+        word-break: break-all;
+        line-height: 1.5;
+      }
+      .status {
+        margin-top: 4px;
+        min-height: 18px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+      .status.rec { color: var(--red); font-weight: 700; }
+      .status.err { color: #c0392b; }
+      .actions { display: flex; gap: 10px; margin-top: 4px; }
+      button {
+        flex: 1;
+        min-height: 40px;
+        border: 0;
+        border-radius: 12px;
+        font: inherit;
+        font-weight: 750;
+        cursor: pointer;
+      }
+      button.primary {
+        color: #fff;
+        background: linear-gradient(135deg, #ff2442, #d7193f);
+        box-shadow: 0 8px 20px rgba(255, 36, 66, 0.3);
+      }
+      button.primary:disabled { opacity: 0.55; cursor: wait; }
+      button.secondary {
+        color: #8c2b38;
+        background: #f6e3e6;
+      }
+      button.secondary:disabled { opacity: 0.55; cursor: wait; }
+      .dirrow {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-top: 8px;
+      }
+      .dirrow .dirname {
+        flex: 1;
+        min-width: 0;
+        padding: 8px 10px;
+        border-radius: 10px;
+        background: var(--red-soft);
+        color: #8c2b38;
+        font-size: 12px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .dirrow button {
+        flex: 0 0 auto;
+        min-height: 34px;
+        padding: 0 12px;
+        border-radius: 10px;
+      }
+      .hint {
+        margin-top: 10px;
+        padding-top: 10px;
+        border-top: 1px dashed var(--line);
+        color: var(--muted);
+        font-size: 11.5px;
+        line-height: 1.7;
+      }
+      .hint code { background: var(--red-soft); border-radius: 5px; padding: 1px 5px; color: #8c2b38; }
+      .optrow label.opt {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 700;
+        cursor: pointer;
+        user-select: none;
+      }
+      .optrow input[type="checkbox"] {
+        width: 16px;
+        height: 16px;
+        accent-color: var(--red);
+        cursor: pointer;
+      }
+      .optdesc {
+        margin-top: 6px;
+        color: var(--muted);
+        font-size: 11.5px;
+        line-height: 1.6;
+      }
+    </style>
+  </head>
+  <body>
+    <h1><span class="dot"></span>小红书直播录制</h1>
+
+    <div class="card">
+      <div class="row"><span class="k">当前页面</span><span class="v" id="page">检测中...</span></div>
+      <div class="url" id="url">-</div>
+    </div>
+
+    <div class="card">
+      <div class="row"><span class="k">录制状态</span><span class="v strong" id="recState">未开始</span></div>
+      <div class="row"><span class="k">直播间</span><span class="v" id="room">-</span></div>
+      <div class="row"><span class="k">时长</span><span class="v" id="duration">00:00</span></div>
+      <div class="row"><span class="k">数据量</span><span class="v" id="bytes">0 B</span></div>
+      <div class="row"><span class="k">已写盘</span><span class="v" id="written">0 B</span></div>
+      <div class="row"><span class="k">评论数</span><span class="v strong" id="count">0</span></div>
+      <div class="row"><span class="k">分段</span><span class="v" id="segCount">-</span></div>
+      <div class="row"><span class="k">保存方式</span><span class="v" id="channel">浏览器下载</span></div>
+      <div class="row"><span class="k">下载任务</span><span class="v" id="downloadState">-</span></div>
+      <div class="row"><span class="k">视频流</span><span class="v" id="flv">等待捕获...</span></div>
+      <div class="status" id="status">就绪</div>
+      <div class="status" id="exportStatus" style="display:none; color:#e02a3f; font-weight:700;"></div>
+    </div>
+
+    <div class="card">
+      <div class="row"><span class="k">保存位置</span></div>
+      <div class="dirrow">
+        <span class="dirname" id="outdir">浏览器默认下载目录</span>
+        <button id="pickDirBtn" class="secondary">打开</button>
+      </div>
+    </div>
+
+    <div class="card optrow">
+      <label class="opt">
+        <input type="checkbox" id="autoRetry" checked>
+        <span>断流自动重试（分段保存，不拼接）</span>
+      </label>
+      <div class="optdesc">直播中断流超过 10 秒自动重新拉流，每次重连成功生成新的时间戳文件夹</div>
+    </div>
+
+    <div class="actions">
+      <button id="toggleBtn" class="primary">开始录制</button>
+      <button id="exportDataBtn" class="secondary" style="display:none;">导出数据</button>
+    </div>
+
+    <div class="actions">
+      <button id="openDirBtn" class="secondary" style="min-height:30px; font-size:11.5px;">打开保存文件夹</button>
+        <button id="clearCacheBtn" class="secondary" style="min-height:30px; font-size:11.5px;">清理插件记录</button>
+    </div>
+
+    <div class="hint">
+      开始录制后，插件通过浏览器下载接口把 FLV 流保存到默认下载目录下的
+      <code>时间戳_房间号/</code>。下载任务 ID、文件名、状态、已接收字节和错误原因会持续记录。
+      停止采集不会取消视频下载，避免 Chrome 删除未完成的临时文件；请在浏览器下载完成后查看文件。
+      断流或下载任务中断时，自动重试会创建新的时间段文件夹，不拼接。
+      「清理历史缓存」只清除插件记录，不删除浏览器已经下载的文件。
+    </div>
+
+    <script src="popup_downloads.js"></script>
+  </body>
+</html>
